@@ -3,7 +3,7 @@ services:
     build: .
     image: aistudio-visualizer
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     volumes:
       - .:/app
     container_name: visualizer-app
