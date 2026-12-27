@@ -99,9 +99,11 @@ def fetch_all_files(service: Any, folder_id: str) -> list[dict[str, Any]]:
         response = service.files().list(
             q=query, spaces='drive', pageSize=1000,
             orderBy='modifiedTime desc',
-            fields="nextPageToken, files(id, name, description, createdTime, modifiedTime, mimeType)",
+            fields="nextPageToken, incompleteSearch, files(id, name, description, createdTime, modifiedTime, mimeType)",
             pageToken=page_token
         ).execute()
+        if response.get("incompleteSearch"):
+            raise RuntimeError("Google Drive returned an incomplete file list. Please retry the sync.")
         files.extend(response.get('files', []))
         page_token = response.get('nextPageToken', None)
         if page_token is None:
@@ -128,7 +130,7 @@ def load_existing_cache(filename: str) -> dict[str, dict[str, Any]]:
         print(f"--- Warning: Failed to load cache ({e}). Starting fresh. ---")
         return {}
 
-def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]) -> dict[str, Any] | None:
+def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]) -> dict[str, Any]:
     """Downloads content, parses JSON, and extracts chat metadata."""
     file_id = file_data.get("id", "").replace("prompts/", "")
     file_name = file_data.get("name", "Unknown")
@@ -145,12 +147,12 @@ def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]
         file_content = fh.getvalue().decode('utf-8')
         data = json.loads(file_content)
 
-        if not isinstance(data, dict) or "chunkedPrompt" not in data:
-            return None
+        if not isinstance(data, dict) or not isinstance(data.get("chunkedPrompt"), dict):
+            raise ValueError("Missing or invalid chunkedPrompt")
 
         parent_info = None
         children_info = []
-        chunks = data.get("chunkedPrompt", {}).get("chunks", [])
+        chunks = data["chunkedPrompt"].get("chunks", [])
         for chunk in chunks:
             if chunk.get("branchParent"):
                 parent_info = {"id": chunk["branchParent"].get("promptId")}
@@ -167,12 +169,9 @@ def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]
             "description": file_data.get("description")
         }
 
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        # Silently skip files that are not valid JSON
-        return None
     except Exception as e:
-        print(f"\n--- Error processing file {file_name}: {e}")
-        return None
+        # A missing chat in the saved map would cause cleanup to delete its favorites and tags.
+        raise RuntimeError(f'Could not read chat "{file_name}". Sync stopped without saving changes.') from e
 
 def process_files(
     creds: Credentials,
@@ -228,15 +227,10 @@ def process_files(
     if files_to_download:
         completed_downloads = 0
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            future_to_file = {
-                executor.submit(download_and_parse_single_file, creds, f): f
-                for f in files_to_download
-            }
-            for future in as_completed(future_to_file):
+            futures = [executor.submit(download_and_parse_single_file, creds, f) for f in files_to_download]
+            for future in as_completed(futures):
+                chat_map.append(future.result())
                 completed_downloads += 1
-                result = future.result()
-                if result:
-                    chat_map.append(result)
 
                 msg = f"Downloaded {completed_downloads}/{total_needed} files"
                 print(f"\r--- {msg} ---", end="")
