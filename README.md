@@ -1,7 +1,7 @@
 # AI Studio Chat Visualizer
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Python Version](https://img.shields.io/badge/python-3.7+-blue.svg)
+![Python Version](https://img.shields.io/badge/python-3.10+-blue.svg)
 ![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)
 
 > While working extensively with Google AI Studio, I found it difficult to keep track of dozens of branching conversations. This tool was created to solve that problem by providing a clear and convenient way to navigate the tree of my ideas.
@@ -44,7 +44,7 @@ There are two ways to run this application: using Docker (recommended) or manual
 
 ### Step 1: Common Prerequisites (for both methods)
 
-Regardless of which method you choose, you need to complete these two steps first:
+Both methods require **Python 3.10 or later** on the host for the initial Google sign-in.
 
 **1. Clone the repository:**
 
@@ -73,7 +73,7 @@ cd aistudio-chat-visualizer
 
 ### Method 1: Running with Docker (Recommended)
 
-This is the easiest way to run the application in an isolated container.
+Before signing in, follow steps 1 and 2 of [Manual Installation](#method-2-manual-installation-with-python) to create a virtual environment and install the dependencies on the host.
 
 1.  **Initial authentication** (run once on the host to generate `token.json`):
     ```bash
@@ -103,15 +103,18 @@ Use this method if you prefer not to use Docker.
 1.  **Create and activate a virtual environment:**
 
     ```bash
-    python3 -m venv venv
     # For macOS/Linux
+    python3 -m venv venv
     source venv/bin/activate
-    # For Windows
-    venv\Scripts\activate
+    ```
+    ```powershell
+    # For Windows (PowerShell)
+    python -m venv venv
+    .\venv\Scripts\Activate.ps1
     ```
 2.  **Install dependencies:**
     ```bash
-    pip install -r requirements.txt
+    python -m pip install -r requirements.txt
     ```
 3.  **Fetch your chat data** (run this on first launch and to update):
     ```bash
