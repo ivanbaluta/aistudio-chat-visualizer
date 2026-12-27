@@ -1,59 +1,30 @@
-import json
 import os
 import traceback
 import threading
+from pathlib import Path
+
 import read_chats
+import storage
 from flask import Flask, request, jsonify, send_from_directory
 
 # --- Configuration ---
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024  # Limit request payloads to 2MB
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-STATIC_DIR = os.path.join(BASE_DIR, 'static')
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
 
-DATA_FILES = {
-    'favorites': {'path': os.path.join(BASE_DIR, 'favorites.json'), 'default': []},
-    'tags': {'path': os.path.join(BASE_DIR, 'tags.json'), 'default': {}},
-    'all_tags': {'path': os.path.join(BASE_DIR, 'all_tags.json'), 'default': []}
-}
 
-# --- Helper Functions ---
+def error_response(message, status=400):
+    return jsonify(status="error", message=message), status
 
-def read_json_file(filepath, default_value):
-    """
-    Safely reads a JSON file.
-    Returns the default value if the file is not found, is empty, or contains an error.
-    """
-    try:
-        if not os.path.exists(filepath):
-            return default_value
-        with open(filepath, encoding='utf-8') as f:
-            return json.load(f)
-    except (json.JSONDecodeError, FileNotFoundError):
-        return default_value
 
-def write_json_file(filepath, data):
-    """
-    Safely and atomically writes data to a JSON file.
-    Writes to a temporary file first, then atomically replaces the destination.
-    """
-    temp_filepath = f"{filepath}.tmp"
-    try:
-        with open(temp_filepath, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_filepath, filepath)
-        return True
-    except Exception as e:
-        print(f"Error writing to file {filepath}: {e}")
-        if os.path.exists(temp_filepath):
-            try:
-                os.remove(temp_filepath)
-            except OSError:
-                pass
-        return False
+@app.errorhandler(OSError)
+@app.errorhandler(ValueError)
+def storage_error(error):
+    app.logger.exception("Failed to access local data")
+    return error_response("Cannot read or save local data. Check the JSON files and retry.", 500)
+
 
 # --- Frontend Serving ---
 
@@ -77,61 +48,72 @@ def serve_chat_data():
 
 # --- API Endpoints ---
 
-@app.route('/api/favorites', methods=['GET', 'POST'])
+@app.route("/api/favorites", methods=["GET", "PATCH"])
 def handle_favorites():
-    """Handles reading and writing the favorites data."""
-    config = DATA_FILES['favorites']
-    if request.method == 'GET':
-        data = read_json_file(config['path'], config['default'])
-        return jsonify(data)
-    if request.method == 'POST':
-        if not request.is_json:
-            return jsonify({"status": "error", "message": "Expected JSON payload"}), 400
-        data = request.get_json(silent=True)
-        if not isinstance(data, list) or not all(isinstance(item, str) and 0 < len(item) <= 255 for item in data):
-            return jsonify({"status": "error", "message": "Favorites must be a list of non-empty string IDs"}), 400
-        if write_json_file(config['path'], data):
-            return jsonify({"status": "success"})
-        return jsonify({"status": "error", "message": "Failed to save favorites"}), 500
+    with storage.locked(BASE_DIR):
+        favorites = storage.read_favorites(BASE_DIR)
+        if request.method != "PATCH":
+            return jsonify(favorites)
 
-@app.route('/api/tags', methods=['GET', 'POST'])
+        body = request.get_json(silent=True)
+        if (not isinstance(body, dict) or not storage.valid_id(body.get("chatId"))
+                or not isinstance(body.get("favorite"), bool)):
+            return error_response("Expected a chat ID and a boolean favorite value.")
+        chat_id = body["chatId"]
+        if body["favorite"] != (chat_id in favorites):
+            if body["favorite"]:
+                favorites.append(chat_id)
+            else:
+                favorites = [item for item in favorites if item != chat_id]
+            storage.write_json(BASE_DIR / "favorites.json", favorites)
+        return jsonify(favorites=favorites)
+
+
+@app.get("/api/tag-data")
+@app.route("/api/tags", methods=["GET", "PATCH"])
+@app.route("/api/all-tags", methods=["GET", "PATCH"])
 def handle_tags():
-    """Handles reading and writing the chat-to-tag assignments."""
-    config = DATA_FILES['tags']
-    if request.method == 'GET':
-        data = read_json_file(config['path'], config['default'])
-        return jsonify(data)
-    if request.method == 'POST':
-        if not request.is_json:
-            return jsonify({"status": "error", "message": "Expected JSON payload"}), 400
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify({"status": "error", "message": "Tags must be a dictionary mapping chat IDs to lists of tags"}), 400
-        for chat_id, tags in data.items():
-            if not isinstance(chat_id, str) or not isinstance(tags, list):
-                return jsonify({"status": "error", "message": "Invalid tag mapping structure"}), 400
-            if not all(isinstance(t, str) and 0 < len(t.strip()) <= 100 for t in tags):
-                return jsonify({"status": "error", "message": "Tags must be non-empty strings (max 100 chars)"}), 400
-        if write_json_file(config['path'], data):
-            return jsonify({"status": "success"})
-        return jsonify({"status": "error", "message": "Failed to save tags"}), 500
+    with storage.locked(BASE_DIR):
+        data = storage.read_tag_data(BASE_DIR)
+        tags, catalog = data["tags"], data["allTags"]
+        if request.method != "PATCH":
+            if request.path == "/api/tags":
+                return jsonify(tags)
+            if request.path == "/api/all-tags":
+                return jsonify(catalog)
+            return jsonify(data)
 
-@app.route('/api/all-tags', methods=['GET', 'POST'])
-def handle_all_tags():
-    """Handles reading and writing the global list of all available tags."""
-    config = DATA_FILES['all_tags']
-    if request.method == 'GET':
-        data = read_json_file(config['path'], config['default'])
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or not storage.valid_tag(body.get("tag")):
+            return error_response("Expected a non-empty tag (max 100 characters).")
+        tag = body["tag"]
+        if request.path == "/api/tags":
+            chat_id = body.get("chatId")
+            if not storage.valid_id(chat_id) or not isinstance(body.get("assigned"), bool):
+                return error_response("Expected a chat ID and a boolean assigned value.")
+            if body["assigned"]:
+                if tag not in catalog:
+                    return error_response("This tag no longer exists. Reload the page.", 409)
+                current = tags.setdefault(chat_id, [])
+                if tag not in current:
+                    current.append(tag)
+            elif chat_id in tags:
+                tags[chat_id] = [item for item in tags[chat_id] if item != tag]
+        else:
+            if not isinstance(body.get("present"), bool):
+                return error_response("Expected a boolean present value.")
+            if body["present"]:
+                if tag not in catalog:
+                    catalog.append(tag)
+                    catalog.sort()
+            else:
+                data["allTags"] = [item for item in catalog if item != tag]
+                for chat_id, current in tags.items():
+                    tags[chat_id] = [item for item in current if item != tag]
+
+        storage.write_json(BASE_DIR / "tag_data.json", data)
         return jsonify(data)
-    if request.method == 'POST':
-        if not request.is_json:
-            return jsonify({"status": "error", "message": "Expected JSON payload"}), 400
-        data = request.get_json(silent=True)
-        if not isinstance(data, list) or not all(isinstance(t, str) and 0 < len(t.strip()) <= 100 for t in data):
-            return jsonify({"status": "error", "message": "All tags must be a list of non-empty strings (max 100 chars)"}), 400
-        if write_json_file(config['path'], data):
-            return jsonify({"status": "success"})
-        return jsonify({"status": "error", "message": "Failed to save all tags"}), 500
+
 
 # --- Background Sync Management ---
 

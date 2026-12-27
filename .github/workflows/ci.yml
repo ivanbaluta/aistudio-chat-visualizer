@@ -46,3 +46,4 @@ jobs:
       - name: Run unit and endpoint tests
         run: |
           python -m unittest discover tests
+          node --test tests/client.test.mjs

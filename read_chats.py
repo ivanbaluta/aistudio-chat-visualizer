@@ -2,6 +2,7 @@ import os
 import json
 import io
 import threading
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -13,14 +14,14 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 
+import storage
+
 # --- Configuration ---
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CREDENTIALS_FILE = os.path.join(BASE_DIR, "credentials.json")
 TOKEN_FILE = os.path.join(BASE_DIR, "token.json")
 OUTPUT_FILE = os.path.join(BASE_DIR, "chat_data.json")
-FAVORITES_FILE = os.path.join(BASE_DIR, "favorites.json")
-TAGS_FILE = os.path.join(BASE_DIR, "tags.json")
 # This is a literal folder name and should not be changed unless your folder is named differently.
 AI_STUDIO_FOLDER_NAME = "Google AI Studio"
 MAX_WORKERS = 6
@@ -76,13 +77,29 @@ def authenticate(interactive: bool = True) -> Credentials | None:
             token.write(creds.to_json())
     return creds
 
-def find_aistudio_folder_id(service: Any) -> str | None:
-    """Finds and returns the ID of the Google AI Studio folder."""
+def find_aistudio_folder_id(service: Any, saved_id: str | None = None) -> str | None:
+    """Keep the previous source even if Drive returns another matching folder first."""
     query = f"mimeType='application/vnd.google-apps.folder' and name='{AI_STUDIO_FOLDER_NAME}' and trashed=false"
-    response = service.files().list(q=query, spaces="drive", fields="files(id)").execute()
-    if not response.get('files'):
-        return None
-    return response['files'][0]['id']
+    folder_ids = set()
+    page_token = None
+    while True:
+        response = service.files().list(
+            q=query, spaces="drive", fields="nextPageToken, incompleteSearch, files(id)", pageToken=page_token
+        ).execute()
+        if response.get("incompleteSearch"):
+            raise RuntimeError("Google Drive returned an incomplete folder list. Please retry the sync.")
+        folder_ids.update(folder["id"] for folder in response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+
+    if saved_id:
+        if saved_id not in folder_ids:
+            raise RuntimeError(f"The previous '{AI_STUDIO_FOLDER_NAME}' folder is unavailable. Check its name and access.")
+        return saved_id
+    if len(folder_ids) > 1:
+        raise RuntimeError(f"Multiple '{AI_STUDIO_FOLDER_NAME}' folders found. Rename the extra folders before syncing.")
+    return next(iter(folder_ids), None)
 
 def fetch_all_files(service: Any, folder_id: str) -> list[dict[str, Any]]:
     """Retrieves a list of all prompt files from the specified folder, handling pagination."""
@@ -111,24 +128,32 @@ def fetch_all_files(service: Any, folder_id: str) -> list[dict[str, Any]]:
     print(f"--- Found {len(files)} total chats in folder. ---")
     return files
 
-def load_existing_cache(filename: str) -> dict[str, dict[str, Any]]:
-    """Loads previously saved chat data from the local cache file."""
-    if not os.path.exists(filename):
-        return {}
+def read_chat_map(path: Path) -> bytes | None:
     try:
-        with open(filename, encoding="utf-8") as f:
-            data = json.load(f)
-            chats = data.get("chats", [])
-            cache = {
-                chat["fileId"]: chat for chat in chats
-                if isinstance(chat, dict) and "fileId" in chat
-                and not chat.get("fileName", "").lower().endswith((".json", ".txt", ".lock"))
-            }
-            print(f"--- Loaded {len(cache)} chats from cache. ---")
-            return cache
-    except Exception as e:
-        print(f"--- Warning: Failed to load cache ({e}). Starting fresh. ---")
-        return {}
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def load_existing_cache(snapshot: bytes | None) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """Only a missing cache allows automatic selection of a new source folder."""
+    if snapshot is None:
+        return None, {}
+    try:
+        data = json.loads(snapshot)
+    except ValueError as e:
+        raise RuntimeError("Cannot read the previous chat map. Restore it before syncing.") from e
+
+    if (not isinstance(data, dict) or not isinstance(data.get("folderId"), str)
+            or not data["folderId"].strip() or not isinstance(data.get("chats"), list)):
+        raise RuntimeError("The previous chat map is invalid. Restore it before syncing.")
+    cache = {
+        chat["fileId"]: chat for chat in data["chats"]
+        if isinstance(chat, dict) and "fileId" in chat
+        and not chat.get("fileName", "").lower().endswith((".json", ".txt", ".lock"))
+    }
+    print(f"--- Loaded {len(cache)} chats from cache. ---")
+    return data["folderId"], cache
 
 def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]) -> dict[str, Any]:
     """Downloads content, parses JSON, and extracts chat metadata."""
@@ -265,103 +290,40 @@ def sanitize_chat_links(chat_map: list[dict[str, Any]]) -> list[dict[str, Any]]:
     print(f"--- Check complete. Fixed links: {fixed_links_count}. ---")
     return chat_map
 
-def save_data(folder_id: str, chat_map: list[dict[str, Any]], filename: str):
-    """Saves the final data structure to a JSON file."""
-    output_data = {"folderId": folder_id, "chats": chat_map}
-    temp_filename = f"{filename}.tmp"
-    try:
-        with open(temp_filename, "w", encoding="utf-8") as f:
-            json.dump(output_data, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_filename, filename)
-        print(f"\n\n--- SUCCESS! ---\nChat map ({len(chat_map)} chats) saved to file: {filename}")
-    except Exception as e:
-        print(f"--- Error saving data to {filename}: {e}")
-        if os.path.exists(temp_filename):
-            try:
-                os.remove(temp_filename)
-            except OSError:
-                pass
-        raise
+def save_sync(output: Path, previous: bytes | None, folder_id: str, chats: list[dict[str, Any]]):
+    """Publish the map and prune only confirmed deletions, preserving edits made during download."""
+    directory = output.parent
+    valid_ids = {chat["fileId"] for chat in chats if chat.get("fileId")}
+    with storage.locked(directory):
+        # A standalone sync and the Flask refresh can finish in reverse order.
+        if read_chat_map(output) != previous:
+            raise RuntimeError("Another sync updated the chat map. Please retry.")
 
-def cleanup_orphaned_data(
-    chat_map: list[dict[str, Any]],
-    favorites_file: str | None = None,
-    tags_file: str | None = None
-) -> dict[str, Any]:
-    """
-    Removes entries from favorites.json and tags.json that are not present in chat_map.
-    Safeguards against empty or invalid chat_map to prevent accidental data loss.
-    """
-    fav_path = favorites_file or FAVORITES_FILE
-    tags_path = tags_file or TAGS_FILE
+        favorites = storage.read_favorites(directory)
+        data = storage.read_tag_data(directory)
+        kept_favorites = [fid for fid in favorites if fid in valid_ids]
+        kept_tags = {cid: tags for cid, tags in data["tags"].items() if cid in valid_ids}
+        if previous is None and (kept_favorites != favorites or kept_tags != data["tags"]):
+            raise RuntimeError("Existing favorites or tags do not match this folder. Restore the previous chat map before syncing.")
 
-    valid_ids = {
-        chat["fileId"] for chat in chat_map
-        if isinstance(chat, dict) and chat.get("fileId")
-    }
+        storage.write_json(output, {"folderId": folder_id, "chats": chats})
+        if not valid_ids:
+            return
+        if kept_favorites != favorites:
+            storage.write_json(directory / "favorites.json", kept_favorites)
+        if kept_tags != data["tags"]:
+            data["tags"] = kept_tags
+            storage.write_json(directory / "tag_data.json", data)
 
-    stats = {
-        "removed_favorites": 0,
-        "removed_tags": 0,
-        "removed_favorite_ids": [],
-        "removed_tag_ids": []
-    }
-
-    if not valid_ids:
-        print("--- Cleanup skipped: No valid chat IDs found in chat data. ---")
-        return stats
-
-    # Clean favorites.json
-    if os.path.exists(fav_path):
-        try:
-            with open(fav_path, encoding="utf-8") as f:
-                favorites = json.load(f)
-            if isinstance(favorites, list):
-                cleaned_favorites = [fid for fid in favorites if fid in valid_ids]
-                removed_favs = [fid for fid in favorites if fid not in valid_ids]
-                if removed_favs:
-                    temp_fav = f"{fav_path}.tmp"
-                    with open(temp_fav, "w", encoding="utf-8") as f:
-                        json.dump(cleaned_favorites, f, indent=2, ensure_ascii=False)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(temp_fav, fav_path)
-                    stats["removed_favorites"] = len(removed_favs)
-                    stats["removed_favorite_ids"] = removed_favs
-                    print(f"--- Cleaned up {len(removed_favs)} orphaned favorites: {removed_favs} ---")
-        except Exception as e:
-            print(f"--- Warning: Could not clean up {fav_path}: {e} ---")
-
-    # Clean tags.json
-    if os.path.exists(tags_path):
-        try:
-            with open(tags_path, encoding="utf-8") as f:
-                tags = json.load(f)
-            if isinstance(tags, dict):
-                cleaned_tags = {cid: tlist for cid, tlist in tags.items() if cid in valid_ids}
-                removed_tags = [cid for cid in tags if cid not in valid_ids]
-                if removed_tags:
-                    temp_tags = f"{tags_path}.tmp"
-                    with open(temp_tags, "w", encoding="utf-8") as f:
-                        json.dump(cleaned_tags, f, indent=2, ensure_ascii=False)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(temp_tags, tags_path)
-                    stats["removed_tags"] = len(removed_tags)
-                    stats["removed_tag_ids"] = removed_tags
-                    print(f"--- Cleaned up {len(removed_tags)} orphaned tag entries: {removed_tags} ---")
-        except Exception as e:
-            print(f"--- Warning: Could not clean up {tags_path}: {e} ---")
-
-    return stats
 
 # --- Main Execution ---
 
 def main(interactive: bool = True, progress_callback: Callable[[int, int, str], None] | None = None):
     """Main function to run the sync script."""
     try:
+        output = Path(OUTPUT_FILE)
+        previous = read_chat_map(output)
+        saved_id, existing_cache = load_existing_cache(previous)
         creds = authenticate(interactive=interactive)
         if not creds:
             print("Authentication failed. Exiting.")
@@ -369,19 +331,17 @@ def main(interactive: bool = True, progress_callback: Callable[[int, int, str], 
 
         service = build("drive", "v3", credentials=creds, cache_discovery=False)
 
-        folder_id = find_aistudio_folder_id(service)
+        folder_id = find_aistudio_folder_id(service, saved_id)
         if not folder_id:
             print(f"Folder '{AI_STUDIO_FOLDER_NAME}' not found on your Google Drive.")
             raise FileNotFoundError(f"Folder '{AI_STUDIO_FOLDER_NAME}' not found on Google Drive.")
         print(f"--- Folder '{AI_STUDIO_FOLDER_NAME}' found (ID: {folder_id}). ---")
 
-        existing_cache = load_existing_cache(OUTPUT_FILE)
         all_files = fetch_all_files(service, folder_id)
 
         raw_chat_map = process_files(creds, all_files, existing_cache, progress_callback)
         sanitized_chat_map = sanitize_chat_links(raw_chat_map)
-        save_data(folder_id, sanitized_chat_map, OUTPUT_FILE)
-        cleanup_orphaned_data(sanitized_chat_map)
+        save_sync(output, previous, folder_id, sanitized_chat_map)
 
         if progress_callback:
             progress_callback(len(all_files), len(all_files), f"Successfully synced {len(sanitized_chat_map)} chats.")

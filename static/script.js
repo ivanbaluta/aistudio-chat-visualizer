@@ -12,11 +12,27 @@ import * as graph from './js/graph.js';
 import * as filters from './js/filters.js';
 import * as ui from './js/ui.js';
 
+let busy = false;
+
+// A late response must not replace a newer snapshot in the same tab.
+function setBusy(value) {
+    busy = value;
+    DOM.refreshDataBtn.disabled = busy;
+    const disabled = busy || !state.dataReady;
+    DOM.manageTagsBtn.disabled = disabled;
+    DOM.newGlobalTagInput.readOnly = disabled;
+    DOM.addTagSelect.disabled = disabled;
+    DOM.favoriteStar.inert = disabled;
+    DOM.descTagsList.inert = disabled;
+    DOM.allTagsList.inert = disabled;
+}
+
 /**
  * Main graph update pipeline: gathers filters, filters chats, preserves branches, and renders.
  * @param {boolean} [shouldRefocus=false]
  */
 export function updateGraph(shouldRefocus = false) {
+    if (!state.network) return;
     const activeFilters = filters.getActiveFilters();
     const filteredChats = filters.applyFilters(activeFilters);
     const finalData = filters.preserveBranchIntegrity(filteredChats);
@@ -43,7 +59,12 @@ export async function loadAndRender() {
     DOM.loadingLabel.style.display = 'block';
     DOM.networkContainer.style.display = 'none';
 
-    await api.loadInitialData();
+    try {
+        await api.loadInitialData();
+    } catch (error) {
+        DOM.loadingLabel.innerText = 'Could not load data. Reload the page to retry.';
+        throw error;
+    }
     ui.populateTagFilter(onFilterChange);
     ui.populateTagAddSelect();
     filters.loadFiltersFromLocalStorage(() => ui.populateTagFilter(onFilterChange));
@@ -68,7 +89,8 @@ export async function loadAndRender() {
  * Handles the Google Drive data refresh flow and polls background task status.
  */
 async function handleRefreshClick() {
-    DOM.refreshDataBtn.disabled = true;
+    if (busy) return;
+    setBusy(true);
     DOM.refreshSpinner.classList.remove('hidden');
     ui.showNotification('Initiating sync with Google Drive...', 'success', 0);
 
@@ -107,93 +129,71 @@ async function handleRefreshClick() {
         console.error('Refresh failed:', error);
         ui.showNotification(error.message, 'error', 6000);
     } finally {
-        DOM.refreshDataBtn.disabled = false;
+        setBusy(false);
         DOM.refreshSpinner.classList.add('hidden');
     }
 }
 
-/**
- * Toggles a chat's favorite status with optimistic UI update and server rollback.
- */
-async function handleFavoriteToggle() {
-    if (!state.currentOpenChatId) return;
-    const nodeId = state.currentOpenChatId;
-    const wasFavorite = state.favoriteIds.has(nodeId);
-
-    if (wasFavorite) {
-        state.favoriteIds.delete(nodeId);
-    } else {
-        state.favoriteIds.add(nodeId);
-    }
-    ui.updateFavoriteStar(nodeId);
-    state.nodesDataSet.update({ id: nodeId, color: state.favoriteIds.has(nodeId) ? '#FFD700' : '#97C2FC' });
-
+async function saveChange(request, onSaved) {
+    if (busy || !state.dataReady) return;
+    setBusy(true);
     try {
-        await api.saveFavoritesToServer(state.favoriteIds);
-        updateGraph(false);
+        await request();
+        onSaved();
+        updateGraph();
     } catch (error) {
-        if (wasFavorite) {
-            state.favoriteIds.add(nodeId);
-        } else {
-            state.favoriteIds.delete(nodeId);
-        }
-        ui.updateFavoriteStar(nodeId);
-        state.nodesDataSet.update({ id: nodeId, color: wasFavorite ? '#FFD700' : '#97C2FC' });
         ui.showNotification(error.message, 'error');
-        console.error('Favorite toggle failed:', error);
+    } finally {
+        setBusy(false);
     }
 }
 
-/**
- * Adds selected tag to the currently opened chat.
- */
-async function handleAddTagToChat() {
-    if (!state.currentOpenChatId) return;
-    const newTag = DOM.addTagSelect.value;
-    if (newTag) {
-        if (!state.tagsData[state.currentOpenChatId]) state.tagsData[state.currentOpenChatId] = [];
-        if (!state.tagsData[state.currentOpenChatId].includes(newTag)) {
-            state.tagsData[state.currentOpenChatId].push(newTag);
-        }
-        DOM.addTagSelect.value = '';
-        ui.renderTagsForChat(state.currentOpenChatId, () => updateGraph(false));
+function handleFavoriteToggle() {
+    const chatId = state.currentOpenChatId;
+    if (!chatId) return;
+    const favorite = !state.favoriteIds.has(chatId);
+    return saveChange(() => api.setFavorite(chatId, favorite), () => {
+        if (state.currentOpenChatId) ui.updateFavoriteStar(state.currentOpenChatId);
+    });
+}
 
-        try {
-            await api.saveTagsToServer(state.tagsData);
-            updateGraph(false);
-        } catch (err) {
-            state.tagsData[state.currentOpenChatId] = state.tagsData[state.currentOpenChatId].filter(t => t !== newTag);
-            ui.renderTagsForChat(state.currentOpenChatId, () => updateGraph(false));
-            ui.showNotification(err.message, 'error');
-        }
+function updateTagControls() {
+    for (const tag of state.selectedTags) {
+        if (!state.allTags.includes(tag)) state.selectedTags.delete(tag);
+    }
+    filters.saveFiltersToLocalStorage();
+    ui.populateTagFilter(onFilterChange);
+    ui.populateTagAddSelect();
+    ui.renderAllTagsList(removeGlobalTag);
+    if (state.currentOpenChatId) {
+        ui.renderTagsForChat(state.currentOpenChatId, removeChatTag);
     }
 }
 
-/**
- * Handles creation of new global tags via input in the modal.
- * @param {KeyboardEvent} event
- */
-async function handleNewGlobalTag(event) {
-    if (event.key === 'Enter') {
-        const newTag = event.target.value.trim().toLowerCase();
-        if (newTag && !state.allTags.includes(newTag)) {
-            state.allTags.push(newTag);
-            state.allTags.sort();
-            event.target.value = '';
-            ui.renderAllTagsList(onFilterChange);
-            ui.populateTagFilter(onFilterChange);
-            ui.populateTagAddSelect();
-            try {
-                await api.saveAllTagsToServer(state.allTags);
-            } catch (err) {
-                state.allTags = state.allTags.filter(t => t !== newTag);
-                ui.renderAllTagsList(onFilterChange);
-                ui.populateTagFilter(onFilterChange);
-                ui.populateTagAddSelect();
-                ui.showNotification(err.message, 'error');
-            }
-        }
-    }
+function removeChatTag(chatId, tag) {
+    return saveChange(() => api.setChatTag(chatId, tag, false), updateTagControls);
+}
+
+function handleAddTagToChat() {
+    const chatId = state.currentOpenChatId;
+    const tag = DOM.addTagSelect.value;
+    DOM.addTagSelect.value = '';
+    if (!chatId || !tag || state.tagsData[chatId]?.includes(tag)) return;
+    return saveChange(() => api.setChatTag(chatId, tag, true), updateTagControls);
+}
+
+function removeGlobalTag(tag) {
+    return saveChange(() => api.setGlobalTag(tag, false), updateTagControls);
+}
+
+function handleNewGlobalTag(event) {
+    if (event.key !== 'Enter') return;
+    const tag = event.target.value.trim().toLowerCase();
+    if (!tag || state.allTags.includes(tag)) return;
+    return saveChange(() => api.setGlobalTag(tag, true), () => {
+        event.target.value = '';
+        updateTagControls();
+    });
 }
 
 /**
@@ -207,7 +207,7 @@ function handleGraphClick(params) {
         const chatData = state.fullChatData.find(c => c.fileId === nodeId);
         if (!chatData) return;
 
-        ui.updateDescriptionPanel(chatData, () => updateGraph(false));
+        ui.updateDescriptionPanel(chatData, removeChatTag);
         DOM.descriptionPanel.classList.remove('hidden');
     } else {
         DOM.descriptionPanel.classList.add('hidden');
@@ -242,7 +242,7 @@ function setupEventListeners() {
         });
     }
 
-    DOM.manageTagsBtn.addEventListener('click', () => ui.openTagManager(onFilterChange));
+    DOM.manageTagsBtn.addEventListener('click', () => ui.openTagManager(removeGlobalTag));
     DOM.closeModalBtn.addEventListener('click', () => DOM.tagManagerModal.classList.add('hidden'));
     DOM.newGlobalTagInput.addEventListener('keyup', handleNewGlobalTag);
     DOM.closeDescPanelBtn.addEventListener('click', () => DOM.descriptionPanel.classList.add('hidden'));
@@ -256,11 +256,14 @@ function setupEventListeners() {
  */
 async function initialize() {
     setupEventListeners();
+    setBusy(true);
     try {
         await loadAndRender();
     } catch (error) {
-        DOM.loadingLabel.innerText = "Error loading data. Click '🔄 Refresh Data from Drive' to retry.";
+        ui.showNotification(error.message, 'error');
         console.error("Initialization Error:", error);
+    } finally {
+        setBusy(false);
     }
 }
 

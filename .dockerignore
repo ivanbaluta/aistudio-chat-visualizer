@@ -9,5 +9,8 @@ chat_data.json
 favorites.json
 tags.json
 all_tags.json
+tag_data.json
+.chat-state.lock
+*.json.*.tmp
 tests/
-.github/
+.github/

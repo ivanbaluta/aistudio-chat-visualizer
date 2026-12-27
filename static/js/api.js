@@ -4,100 +4,73 @@
 
 import { state, API } from './state.js';
 
+async function requestJSON(url, options) {
+    const response = await fetch(url, options);
+    if (url === API.chatData && response.status === 404) return { chats: [] };
+    if (!response.ok) {
+        const error = await response.json().catch(() => null);
+        throw new Error(error?.message || `Request failed (${response.status}).`);
+    }
+    return response.json();
+}
+
+function patch(url, change) {
+    if (!state.dataReady) throw new Error('Reload the page before editing.');
+    return requestJSON(url, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(change)
+    });
+}
+
+function applyTagData({ tags, allTags }) {
+    if (!tags || typeof tags !== 'object' || Array.isArray(tags) ||
+        !Object.values(tags).every(Array.isArray) || !Array.isArray(allTags)) {
+        throw new Error('Invalid tag data.');
+    }
+    state.tagsData = tags;
+    state.allTags = allTags;
+}
+
 /**
- * Loads all initial datasets from the server in parallel.
+ * Keep the last snapshot intact until every read succeeds.
  */
 export async function loadInitialData() {
-    const [favRes, tagsRes, allTagsRes, chatRes] = await Promise.all([
-        fetch(API.favorites),
-        fetch(API.tags),
-        fetch(API.allTags),
-        fetch(API.chatData)
+    state.dataReady = false;
+    const [favorites, tagData, { chats }] = await Promise.all([
+        requestJSON(API.favorites),
+        requestJSON(API.tagData),
+        requestJSON(API.chatData)
     ]);
+    if (!Array.isArray(favorites) || !Array.isArray(chats)) throw new Error('Invalid chat or favorites data.');
+    chats.sort((a, b) => new Date(b.modifiedDate || 0) - new Date(a.modifiedDate || 0));
+    const rootNode = chats.find(chat => chat.parent === null);
 
-    state.favoriteIds = new Set(favRes.ok ? await favRes.json() : []);
-    state.tagsData = tagsRes.ok ? await tagsRes.json() : {};
-    state.allTags = allTagsRes.ok ? await allTagsRes.json() : [];
-
-    if (chatRes.ok) {
-        const dataFromFile = await chatRes.json();
-        state.fullChatData = dataFromFile.chats || [];
-        state.fullChatData.sort((a, b) => new Date(b.modifiedDate || 0) - new Date(a.modifiedDate || 0));
-    } else {
-        state.fullChatData = [];
-    }
-
-    const rootNode = state.fullChatData.find(chat => chat.parent === null);
-    state.focusNodeId = rootNode?.fileId ?? (state.fullChatData[0]?.fileId ?? null);
+    applyTagData(tagData);
+    state.favoriteIds = new Set(favorites);
+    state.fullChatData = chats;
+    state.focusNodeId = rootNode?.fileId ?? (chats[0]?.fileId ?? null);
+    state.dataReady = true;
 }
 
-/**
- * Persists the favorite chat IDs set to the server.
- * @param {Set<string>} favoriteIds
- */
-export async function saveFavoritesToServer(favoriteIds) {
-    const response = await fetch(API.favorites, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(Array.from(favoriteIds))
-    });
-    if (!response.ok) {
-        throw new Error('Failed to save favorites to server.');
-    }
-    return true;
+export async function setFavorite(chatId, favorite) {
+    const { favorites } = await patch(API.favorites, { chatId, favorite });
+    if (!Array.isArray(favorites)) throw new Error('Invalid favorites data.');
+    state.favoriteIds = new Set(favorites);
 }
 
-/**
- * Persists the chat-to-tag mappings to the server.
- * @param {Record<string, string[]>} tagsData
- */
-export async function saveTagsToServer(tagsData) {
-    const response = await fetch(API.tags, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(tagsData)
-    });
-    if (!response.ok) {
-        throw new Error('Failed to save chat tags to server.');
-    }
-    return true;
+export async function setChatTag(chatId, tag, assigned) {
+    applyTagData(await patch(API.tags, { chatId, tag, assigned }));
 }
 
-/**
- * Persists the global list of all available tags to the server.
- * @param {string[]} allTags
- */
-export async function saveAllTagsToServer(allTags) {
-    const response = await fetch(API.allTags, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(allTags)
-    });
-    if (!response.ok) {
-        throw new Error('Failed to save tags to server.');
-    }
-    return true;
+export async function setGlobalTag(tag, present) {
+    applyTagData(await patch(API.allTags, { tag, present }));
 }
 
-/**
- * Initiates the Google Drive data refresh task on the server.
- */
-export async function triggerRefresh() {
-    const response = await fetch(API.refreshData, { method: 'POST' });
-    if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.message || 'Failed to start data refresh.');
-    }
-    return response.json();
+export function triggerRefresh() {
+    return requestJSON(API.refreshData, { method: 'POST' });
 }
 
-/**
- * Queries the current background sync task status from the server.
- */
-export async function queryRefreshStatus() {
-    const response = await fetch(API.refreshStatus);
-    if (!response.ok) {
-        throw new Error('Failed to query sync status from server.');
-    }
-    return response.json();
+export function queryRefreshStatus() {
+    return requestJSON(API.refreshStatus);
 }

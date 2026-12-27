@@ -3,6 +3,7 @@
  */
 
 export const state = {
+    dataReady: false,
     fullChatData: [],
     favoriteIds: new Set(),
     tagsData: {},
@@ -25,6 +26,7 @@ if (typeof window !== 'undefined') {
 
 export const API = {
     favorites: '/api/favorites',
+    tagData: '/api/tag-data',
     tags: '/api/tags',
     allTags: '/api/all-tags',
     chatData: 'chat_data.json',

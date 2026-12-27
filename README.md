@@ -38,6 +38,14 @@ Your data privacy is the highest priority. This application is designed with a "
 *   **Local storage:** All processed information—the chat map, your list of favorites, and your tags—is stored in simple JSON files within the project folder on your own disk.
 *   **Fully Open-Source:** You can review the code yourself to verify that it performs no hidden actions to send your data online.
 
+### Sync and local data
+
+The first sync requires exactly one accessible folder named "Google AI Studio". Later syncs use the folder ID saved in `chat_data.json`. If the folder was renamed or access changed, restore its name or access before retrying. The app will not switch to another folder automatically.
+
+Favorites stay in `favorites.json`. The first change to tags or their assignments saves both in `tag_data.json`, including when sync removes assignments for deleted chats. The original `tags.json` and `all_tags.json` stay untouched. Once `tag_data.json` exists, back it up along with `favorites.json` and `chat_data.json`.
+
+After upgrading, restart the server and reload any open tabs. The app now saves one change at a time. If a data file cannot be read, restore it from a backup and reload the page before editing.
+
 ## 🛠️ Setup & Installation
 
 There are two ways to run this application: using Docker (recommended) or manually with Python.

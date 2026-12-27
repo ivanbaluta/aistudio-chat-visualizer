@@ -1,110 +1,78 @@
-import os
-import sys
 import json
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from read_chats import cleanup_orphaned_data
+from read_chats import save_sync
 
 
-class TestCleanupOrphanedData(unittest.TestCase):
+class TestSyncCleanup(unittest.TestCase):
     def setUp(self):
-        self.test_dir = tempfile.TemporaryDirectory()
-        self.fav_file = os.path.join(self.test_dir.name, "favorites.json")
-        self.tags_file = os.path.join(self.test_dir.name, "tags.json")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.output = root / "chat_data.json"
+        self.favorites = root / "favorites.json"
+        self.tags = root / "tag_data.json"
+        self.previous = b'{"folderId":"folder","chats":[{"fileId":"a"},{"fileId":"b"}]}'
+        self.output.write_bytes(self.previous)
+        self.favorites.write_bytes(b'["a","b"]')
+        self.tags.write_bytes(b'{"tags":{"a":["Work"],"b":["Home"]},"allTags":["Work","Home"]}')
 
-    def tearDown(self):
-        self.test_dir.cleanup()
+    def sync(self, *ids):
+        save_sync(self.output, self.previous, "folder", [{"fileId": cid} for cid in ids])
 
-    def test_cleanup_removes_orphaned_favorites(self):
-        with open(self.fav_file, "w", encoding="utf-8") as f:
-            json.dump(["chat1", "orphan_fav", "chat2"], f)
-
-        chat_map = [{"fileId": "chat1"}, {"fileId": "chat2"}]
-        stats = cleanup_orphaned_data(chat_map, favorites_file=self.fav_file, tags_file=self.tags_file)
-
-        self.assertEqual(stats["removed_favorites"], 1)
-        self.assertEqual(stats["removed_favorite_ids"], ["orphan_fav"])
-
-        with open(self.fav_file, encoding="utf-8") as f:
-            updated = json.load(f)
-        self.assertEqual(updated, ["chat1", "chat2"])
-
-    def test_cleanup_removes_orphaned_tags(self):
-        with open(self.tags_file, "w", encoding="utf-8") as f:
-            json.dump({
-                "chat1": ["tagA"],
-                "orphan_chat": ["tagB"],
-                "chat2": ["tagC", "tagD"]
-            }, f)
-
-        chat_map = [{"fileId": "chat1"}, {"fileId": "chat2"}]
-        stats = cleanup_orphaned_data(chat_map, favorites_file=self.fav_file, tags_file=self.tags_file)
-
-        self.assertEqual(stats["removed_tags"], 1)
-        self.assertEqual(stats["removed_tag_ids"], ["orphan_chat"])
-
-        with open(self.tags_file, encoding="utf-8") as f:
-            updated = json.load(f)
-        self.assertEqual(updated, {
-            "chat1": ["tagA"],
-            "chat2": ["tagC", "tagD"]
+    def test_removes_orphans_but_preserves_catalog_and_new_assignments(self):
+        # The user changed favorites and tags while files were downloading.
+        self.favorites.write_bytes(b'["b"]')
+        self.tags.write_bytes(b'{"tags":{"a":["Work"],"b":["Home","Work"]},"allTags":["Work","Home"]}')
+        self.sync("b")
+        self.assertEqual(json.loads(self.favorites.read_bytes()), ["b"])
+        self.assertEqual(json.loads(self.tags.read_bytes()), {
+            "tags": {"b": ["Home", "Work"]}, "allTags": ["Work", "Home"]
         })
 
-    def test_cleanup_preserves_when_all_valid(self):
-        with open(self.fav_file, "w", encoding="utf-8") as f:
-            json.dump(["chat1"], f)
-        with open(self.tags_file, "w", encoding="utf-8") as f:
-            json.dump({"chat1": ["tagA"]}, f)
+    def test_removes_only_deleted_favorites(self):
+        self.sync("a")
+        self.assertEqual(json.loads(self.favorites.read_bytes()), ["a"])
 
-        chat_map = [{"fileId": "chat1"}, {"fileId": "chat2"}]
-        stats = cleanup_orphaned_data(chat_map, favorites_file=self.fav_file, tags_file=self.tags_file)
+    def test_preserves_unchanged_files_and_guards_against_empty_map(self):
+        for ids in (("a", "b"), ()):
+            with self.subTest(ids=ids):
+                self.output.write_bytes(self.previous)
+                before = [self.favorites.read_bytes(), self.tags.read_bytes()]
+                self.sync(*ids)
+                self.assertEqual([self.favorites.read_bytes(), self.tags.read_bytes()], before)
 
-        self.assertEqual(stats["removed_favorites"], 0)
-        self.assertEqual(stats["removed_tags"], 0)
+    def test_missing_files_are_not_created_by_cleanup(self):
+        self.favorites.unlink()
+        self.tags.unlink()
+        self.sync("a")
+        self.assertFalse(self.favorites.exists())
+        self.assertFalse(self.tags.exists())
 
-        with open(self.fav_file, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), ["chat1"])
-        with open(self.tags_file, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"chat1": ["tagA"]})
+    def test_corrupt_data_stops_sync_before_any_write(self):
+        for path in (self.favorites, self.tags):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(b"{")
+                before = [self.favorites.read_bytes(), self.tags.read_bytes()]
+                with self.assertRaises(json.JSONDecodeError):
+                    self.sync("a")
+                self.assertEqual(self.output.read_bytes(), self.previous)
+                self.assertEqual([self.favorites.read_bytes(), self.tags.read_bytes()], before)
+                path.write_bytes(original)
 
-    def test_cleanup_guard_against_empty_chat_map(self):
-        with open(self.fav_file, "w", encoding="utf-8") as f:
-            json.dump(["chat1", "chat2"], f)
-        with open(self.tags_file, "w", encoding="utf-8") as f:
-            json.dump({"chat1": ["tagA"]}, f)
-
-        stats = cleanup_orphaned_data([], favorites_file=self.fav_file, tags_file=self.tags_file)
-        self.assertEqual(stats["removed_favorites"], 0)
-        self.assertEqual(stats["removed_tags"], 0)
-
-        with open(self.fav_file, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), ["chat1", "chat2"])
-        with open(self.tags_file, encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"chat1": ["tagA"]})
-
-    def test_cleanup_handles_missing_files(self):
-        chat_map = [{"fileId": "chat1"}]
-        stats = cleanup_orphaned_data(
-            chat_map,
-            favorites_file=os.path.join(self.test_dir.name, "nonexistent_favs.json"),
-            tags_file=os.path.join(self.test_dir.name, "nonexistent_tags.json")
-        )
-        self.assertEqual(stats["removed_favorites"], 0)
-        self.assertEqual(stats["removed_tags"], 0)
-
-    def test_cleanup_handles_corrupted_json(self):
-        with open(self.fav_file, "w", encoding="utf-8") as f:
-            f.write("{invalid json syntax")
-
-        chat_map = [{"fileId": "chat1"}]
-        stats = cleanup_orphaned_data(chat_map, favorites_file=self.fav_file, tags_file=self.tags_file)
-        self.assertEqual(stats["removed_favorites"], 0)
-
-        with open(self.fav_file, encoding="utf-8") as f:
-            self.assertEqual(f.read(), "{invalid json syntax")
+    def test_stale_sync_cannot_undo_a_newer_sync(self):
+        self.sync("a", "b", "c")
+        self.favorites.write_bytes(b'["c"]')
+        with self.assertRaisesRegex(RuntimeError, "Another sync"):
+            self.sync("a", "b")
+        self.assertEqual(json.loads(self.output.read_bytes())["chats"][-1]["fileId"], "c")
+        self.assertEqual(self.favorites.read_bytes(), b'["c"]')
 
 
 if __name__ == "__main__":
