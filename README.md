@@ -146,6 +146,10 @@ Use this method if you prefer not to use Docker.
     *   In the side panel, select a tag from the dropdown list to assign it to the current chat.
 *   **Open source file:** Click the "↗️ Open source file in Google Drive" button in the side panel to navigate to the file on your Drive.
 
+## 🔗 Related Projects
+
+[git-to-context (gtc)](https://github.com/ivanbaluta/git-to-context) helps you prepare code for review in Google AI Studio. Run `gtc . --diff HEAD` in your repository to inspect local changes, then copy the text from **LLM** view into a chat.
+
 ## 📜 License
 
 This project is distributed under the MIT License. See the `LICENSE` file for more details.
