@@ -61,6 +61,16 @@ def valid_tag(value):
     return isinstance(value, str) and 0 < len(value.strip()) <= 100
 
 
+def chat_exists(directory: Path, chat_id: str) -> bool:
+    """Check the current map under the same lock as sync and the pending edit."""
+    data = _read(directory / "chat_data.json", _missing)
+    if data is _missing:
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
+        raise ValueError("Invalid chat map")
+    return any(isinstance(chat, dict) and chat.get("fileId") == chat_id for chat in data["chats"])
+
+
 def read_favorites(directory: Path) -> list[str]:
     favorites = _read(directory / "favorites.json", [])
     if not isinstance(favorites, list) or not all(map(valid_id, favorites)):

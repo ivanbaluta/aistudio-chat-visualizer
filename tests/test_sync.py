@@ -68,6 +68,102 @@ class TestChatSync(unittest.TestCase):
                 self.drive.files().get_media.return_value = payload
                 self.assert_sync_preserves_files({"files": [self.cached, self.changed]})
 
+    def test_invalid_drive_id_cannot_trigger_cleanup(self):
+        for file_id in (None, "", "prompts/", 42):
+            with self.subTest(file_id=file_id):
+                self.assert_sync_preserves_files({"files": [self.cached, {"id": file_id}]})
+
+    def test_bad_branch_references_do_not_hide_chats_or_other_links(self):
+        broken = [None, {}, {"promptId": None}, {"promptId": 42}, {"promptId": "prompts/ "},
+                  {"promptId": "prompts/b"}]
+        chunks = [{"branchParent": entry} for entry in broken]
+        chunks.append({"branchChildren": [*broken, {"promptId": "prompts/a"}]})
+        self.drive.files().get_media.return_value = json.dumps({"chunkedPrompt": {"chunks": chunks}}).encode()
+        self.sync({"files": [self.cached, self.changed]})
+        chats = {chat["fileId"]: chat for chat in json.loads(self.output.read_bytes())["chats"]}
+        self.assertIsNone(chats["b"]["parent"])
+        self.assertEqual(chats["b"]["children"], [{"id": "prompts/a"}])
+        self.assertEqual(chats["a"]["parent"], {"id": "prompts/b", "inferred": True})
+
+    def test_legacy_and_invalid_links_are_refetched_once_and_preserve_explicit_parents(self):
+        data = json.loads(self.output.read_bytes())
+        data["chats"][1].update(parent={"id": "prompts/stale"})
+        data["chats"].append({"fileId": "c", "fileName": "C", "modifiedDate": "2025-01-01",
+                              "parent": {"id": None}, "children": [{"id": None}]})
+        self.output.write_text(json.dumps(data), encoding="utf-8")
+        files = [self.cached, dict(self.cached, id="b", name="B"), dict(self.cached, id="c", name="C")]
+        self.drive.files().get_media.side_effect = TimeoutError()
+        self.assert_sync_preserves_files({"files": files})
+        self.drive.files().get_media.reset_mock()
+        payloads = {
+            "b": b'{"chunkedPrompt":{"chunks":[{"branchParent":{"promptId":"prompts/a"}},{"branchParent":{"promptId":null}}]}}',
+            "c": b'{"chunkedPrompt":{"chunks":[{"branchChildren":[{"promptId":"prompts/b"}]}]}}',
+        }
+        self.drive.files().get_media.side_effect = lambda fileId: payloads[fileId]
+        self.sync({"files": files})
+        self.assertCountEqual([call.kwargs["fileId"] for call in self.drive.files().get_media.call_args_list], ["b", "c"])
+        first = self.output.read_bytes()
+        chats = {chat["fileId"]: chat for chat in json.loads(first)["chats"]}
+        self.assertEqual(chats["b"]["parent"], {"id": "prompts/a", "inferred": False})
+        self.assertIsNone(chats["c"]["parent"])
+        self.drive.files().get_media.reset_mock()
+        self.sync({"files": files})
+        self.drive.files().get_media.assert_not_called()
+        self.assertEqual(self.output.read_bytes(), first)
+
+    def test_legacy_children_from_only_the_last_chunk_are_refetched_once(self):
+        files = [dict(self.cached, id=cid, name=cid.upper()) for cid in "abcde"]
+        chunks = [{"branchChildren": [{"promptId": f"prompts/{cid}"}]} for cid in "bc"]
+        download = self.drive.files().get_media
+        download.return_value = json.dumps({"chunkedPrompt": {"chunks": chunks}}).encode()
+        for parent in (None, {"id": "prompts/d", "inferred": True}):
+            with self.subTest(parent=parent):
+                chats = [dict(fileId=f["id"], fileName=f["name"], modifiedDate=f["modifiedTime"]) for f in files]
+                chats[0].update(parent=parent, children=[{"id": "prompts/c"}])
+                chats[3].update(parent={"id": "prompts/e", "inferred": False},
+                                children=[{"id": "prompts/a"}] if parent else [])
+                self.output.write_text(json.dumps({"folderId": "folder", "chats": chats}), encoding="utf-8")
+
+                self.sync({"files": files})
+                download.assert_called_once_with(fileId="a")
+                saved = json.loads(self.output.read_bytes())
+                self.assertEqual(saved["cacheVersion"], read_chats.CACHE_VERSION)
+                by_id = {chat["fileId"]: chat for chat in saved["chats"]}
+                self.assertEqual(by_id["a"]["children"], [{"id": "prompts/b"}, {"id": "prompts/c"}])
+                self.assertEqual(by_id["a"]["parent"], parent)
+                self.assertEqual(by_id["b"]["parent"], {"id": "prompts/a", "inferred": True})
+                download.reset_mock()
+                self.sync({"files": files})
+                download.assert_not_called()
+                self.assertEqual(json.loads(self.output.read_bytes()), saved)
+
+    def test_inferred_parent_is_rebuilt_when_only_the_parent_changes_or_disappears(self):
+        parent = b'{"chunkedPrompt":{"chunks":[{"branchChildren":[{"promptId":"prompts/a"}]}]}}'
+        root = b'{"chunkedPrompt":{"chunks":[]}}'
+        self.output.write_bytes(b'{"folderId":"folder","chats":[]}')
+        self.drive.files().get_media.side_effect = lambda fileId: parent if fileId == "b" else root
+        self.sync({"files": [self.cached, self.changed]})
+        child = json.loads(self.output.read_bytes())["chats"][-1]
+        self.assertEqual(child["parent"], {"id": "prompts/b", "inferred": True})
+
+        # The former parent removes its link. Two new parents claim the same child.
+        files = [self.cached, dict(self.changed, modifiedTime="2025-01-03"),
+                 dict(self.changed, id="c", name="C"), dict(self.changed, id="d", name="D")]
+        self.drive.files().get_media.reset_mock()
+        self.drive.files().get_media.side_effect = lambda fileId: parent if fileId in ("c", "d") else root
+        self.sync({"files": files})
+        incremental = json.loads(self.output.read_bytes())["chats"]
+        self.assertEqual(incremental[-1]["parent"], {"id": "prompts/d", "inferred": True})
+        self.assertEqual(self.drive.files().get_media.call_count, 3)
+        self.output.write_bytes(b'{"folderId":"folder","chats":[]}')
+        self.sync({"files": list(reversed(files))})
+        full = json.loads(self.output.read_bytes())["chats"]
+        self.assertEqual(full, incremental)
+        self.drive.files().get_media.reset_mock()
+        self.sync({"files": files[:2]})
+        self.drive.files().get_media.assert_not_called()
+        self.assertIsNone(json.loads(self.output.read_bytes())["chats"][-1]["parent"])
+
     def test_incomplete_second_page_preserves_local_data(self):
         self.assert_sync_preserves_files(
             {"files": [self.cached], "nextPageToken": "second"},
@@ -92,7 +188,9 @@ class TestChatSync(unittest.TestCase):
         self.favorites.unlink()
         self.tags.unlink()
         self.sync({"files": []})
-        self.assertEqual(json.loads(self.output.read_bytes()), {"folderId": "folder", "chats": []})
+        self.assertEqual(json.loads(self.output.read_bytes()), {
+            "cacheVersion": read_chats.CACHE_VERSION, "folderId": "folder", "chats": []
+        })
 
     def test_missing_map_cannot_silently_prune_existing_marks(self):
         self.output.unlink()

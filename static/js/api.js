@@ -43,6 +43,16 @@ export async function loadInitialData() {
         requestJSON(API.chatData)
     ]);
     if (!Array.isArray(favorites) || !Array.isArray(chats)) throw new Error('Invalid chat or favorites data.');
+    // The server can still serve a legacy map before the first sync after an upgrade.
+    for (const chat of chats) {
+        const validLink = link => {
+            if (typeof link?.id !== 'string') return false;
+            const id = link.id.replace(/^prompts\//, '');
+            return id.length > 0 && id.length <= 255 && !/[\s/]/.test(id) && id !== chat.fileId;
+        };
+        if (!validLink(chat.parent)) chat.parent = null;
+        chat.children = Array.isArray(chat.children) ? chat.children.filter(validLink) : [];
+    }
     chats.sort((a, b) => new Date(b.modifiedDate || 0) - new Date(a.modifiedDate || 0));
     const rootNode = chats.find(chat => chat.parent === null);
 

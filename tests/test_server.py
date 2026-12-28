@@ -23,10 +23,16 @@ class TestServerEndpoints(unittest.TestCase):
         self.assignments = self.root / "tags.json"
         self.catalog = self.root / "all_tags.json"
         self.tag_data = self.root / "tag_data.json"
+        self.chat_map = self.root / "chat_data.json"
+        self.set_chats("a", "b", "c")
         self.favorites.write_text('["a"]', encoding="utf-8")
         self.assignments.write_text('{"a":["Work"],"b":["Work","Home"]}', encoding="utf-8")
         self.catalog.write_text('["Work","Home"]', encoding="utf-8")
         self.client = server.app.test_client()
+
+    def set_chats(self, *ids):
+        data = {"folderId": "folder", "chats": [{"fileId": chat_id} for chat_id in ids]}
+        self.chat_map.write_text(json.dumps(data), encoding="utf-8")
 
     def test_serve_index(self):
         with self.client.get("/") as response:
@@ -107,11 +113,31 @@ class TestServerEndpoints(unittest.TestCase):
             return fav.status_code, tag.status_code
 
         chats = [str(i) for i in range(8)]
+        self.set_chats("a", "b", *chats)
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(edit, chats)), [(200, 200)] * len(chats))
         self.assertCountEqual(json.loads(self.favorites.read_bytes()), ["a", *chats])
         assignments = json.loads(self.tag_data.read_bytes())["tags"]
         self.assertTrue(all(assignments[chat] == ["Home"] for chat in chats))
+
+    def test_stale_tab_cannot_restore_marks_after_sync(self):
+        with self.client.get("/chat_data.json") as response:
+            self.assertIn({"fileId": "c"}, response.get_json()["chats"])
+        self.set_chats("a", "b")
+        for endpoint, change in (("favorites", {"favorite": True}), ("tags", {"tag": "Home", "assigned": True})):
+            response = self.client.patch("/api/" + endpoint, json={"chatId": "c", **change})
+            self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.client.get("/api/favorites").get_json(), ["a"])
+        self.assertFalse(self.tag_data.exists())
+
+    def test_missing_or_unreadable_map_blocks_new_marks(self):
+        new_favorite = {"chatId": "b", "favorite": True}
+        self.chat_map.unlink()
+        self.assertEqual(self.client.patch("/api/favorites", json=new_favorite).status_code, 409)
+        self.chat_map.write_bytes(b'{"chats":null}')
+        with self.assertLogs(server.app.logger, level="ERROR"):
+            self.assertEqual(self.client.patch("/api/favorites", json=new_favorite).status_code, 500)
+        self.assertEqual(self.client.get("/api/favorites").get_json(), ["a"])
 
     def test_legacy_reads_and_first_write_preserve_both_originals(self):
         originals = [self.assignments.read_bytes(), self.catalog.read_bytes()]

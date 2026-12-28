@@ -25,6 +25,7 @@ OUTPUT_FILE = os.path.join(BASE_DIR, "chat_data.json")
 # This is a literal folder name and should not be changed unless your folder is named differently.
 AI_STUDIO_FOLDER_NAME = "Google AI Studio"
 MAX_WORKERS = 6
+CACHE_VERSION = 2
 
 # Thread-local storage for Drive API services to ensure thread safety
 _thread_local = threading.local()
@@ -135,6 +136,20 @@ def read_chat_map(path: Path) -> bytes | None:
         return None
 
 
+def prompt_id(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    file_id = value.removeprefix("prompts/")
+    if not storage.valid_id(file_id) or "/" in file_id or any(c.isspace() for c in file_id):
+        return None
+    return file_id
+
+
+def linked_id(link: Any, file_id: str, key: str = "id") -> str | None:
+    target = prompt_id(link.get(key)) if isinstance(link, dict) else None
+    return target if target != file_id else None
+
+
 def load_existing_cache(snapshot: bytes | None) -> tuple[str | None, dict[str, dict[str, Any]]]:
     """Only a missing cache allows automatic selection of a new source folder."""
     if snapshot is None:
@@ -147,17 +162,32 @@ def load_existing_cache(snapshot: bytes | None) -> tuple[str | None, dict[str, d
     if (not isinstance(data, dict) or not isinstance(data.get("folderId"), str)
             or not data["folderId"].strip() or not isinstance(data.get("chats"), list)):
         raise RuntimeError("The previous chat map is invalid. Restore it before syncing.")
-    cache = {
-        chat["fileId"]: chat for chat in data["chats"]
-        if isinstance(chat, dict) and "fileId" in chat
-        and not chat.get("fileName", "").lower().endswith((".json", ".txt", ".lock"))
-    }
+    cache = {}
+    for chat in data["chats"]:
+        if not isinstance(chat, dict) or not prompt_id(chat.get("fileId")):
+            continue
+        file_id = chat["fileId"]
+        name = chat.get("fileName", "")
+        if not isinstance(name, str) or name.lower().endswith((".json", ".txt", ".lock")):
+            continue
+        parent = chat.get("parent")
+        # Older maps mixed explicit and inferred parents.
+        if parent is not None and (not linked_id(parent, file_id) or not isinstance(parent.get("inferred"), bool)):
+            continue
+        children = chat.get("children", [])
+        if not isinstance(children, list) or not all(linked_id(child, file_id) for child in children):
+            continue
+        # Older imports kept only the last non-empty branchChildren list. An inferred
+        # parent can be added to a cached root without downloading the chat.
+        if children and data.get("cacheVersion") != CACHE_VERSION and (parent is None or parent["inferred"]):
+            continue
+        cache[file_id] = chat
     print(f"--- Loaded {len(cache)} chats from cache. ---")
     return data["folderId"], cache
 
 def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]) -> dict[str, Any]:
     """Downloads content, parses JSON, and extracts chat metadata."""
-    file_id = file_data.get("id", "").replace("prompts/", "")
+    file_id = file_data["id"].removeprefix("prompts/")
     file_name = file_data.get("name", "Unknown")
 
     try:
@@ -179,10 +209,14 @@ def download_and_parse_single_file(creds: Credentials, file_data: dict[str, Any]
         children_info = []
         chunks = data["chunkedPrompt"].get("chunks", [])
         for chunk in chunks:
-            if chunk.get("branchParent"):
-                parent_info = {"id": chunk["branchParent"].get("promptId")}
-            if chunk.get("branchChildren"):
-                children_info.extend([{"id": child.get("promptId")} for child in chunk["branchChildren"]])
+            parent = chunk.get("branchParent")
+            if linked_id(parent, file_id, "promptId"):
+                parent_info = {"id": parent["promptId"], "inferred": False}
+            children = chunk.get("branchChildren")
+            if isinstance(children, list):
+                children_info.extend(
+                    {"id": child["promptId"]} for child in children if linked_id(child, file_id, "promptId")
+                )
 
         return {
             "fileName": file_name,
@@ -227,8 +261,9 @@ def process_files(
         if mime_type in known_non_chat_types:
             continue
 
-        raw_id = file_data.get("id", "")
-        file_id = raw_id.replace("prompts/", "")
+        file_id = prompt_id(file_data.get("id"))
+        if not file_id:
+            raise RuntimeError("Invalid Drive file ID. Sync stopped without saving changes.")
         modified_time = file_data.get("modifiedTime")
 
         if file_id in existing_cache:
@@ -266,26 +301,29 @@ def process_files(
     else:
         print("--- All files are up to date in cache. ---")
 
-    chat_map.sort(key=lambda c: c.get("modifiedDate") or "", reverse=True)
+    # Ties between possible parents must not depend on download completion order.
+    chat_map.sort(key=lambda c: (c.get("modifiedDate") or "", c["fileId"]), reverse=True)
     return chat_map
 
 def sanitize_chat_links(chat_map: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    Fixes 'broken' parent links by iterating through the chat map once.
-    """
+    """Rebuild inferred parents from the current links, preserving explicit parents."""
     print("\n--- Checking link integrity... ---")
-    chat_map_by_id = {chat['fileId']: chat for chat in chat_map}
+    chat_map_by_id = {}
     fixed_links_count = 0
 
+    for chat in chat_map:
+        chat_map_by_id[chat["fileId"]] = chat
+        parent = chat.get("parent")
+        if not linked_id(parent, chat["fileId"]) or parent.get("inferred"):
+            chat["parent"] = None
+
     for parent_chat in chat_map:
-        if parent_chat.get('children'):
-            for child_info in parent_chat['children']:
-                child_id = child_info['id'].replace('prompts/', '')
-                if child_id in chat_map_by_id:
-                    child_chat_object = chat_map_by_id[child_id]
-                    if child_chat_object.get('parent') is None:
-                        child_chat_object['parent'] = {'id': f"prompts/{parent_chat['fileId']}"}
-                        fixed_links_count += 1
+        parent_id = parent_chat["fileId"]
+        for link in parent_chat.get("children") or []:
+            child = chat_map_by_id.get(linked_id(link, parent_id))
+            if child is not None and child["parent"] is None:
+                child["parent"] = {"id": f"prompts/{parent_id}", "inferred": True}
+                fixed_links_count += 1
 
     print(f"--- Check complete. Fixed links: {fixed_links_count}. ---")
     return chat_map
@@ -306,7 +344,7 @@ def save_sync(output: Path, previous: bytes | None, folder_id: str, chats: list[
         if previous is None and (kept_favorites != favorites or kept_tags != data["tags"]):
             raise RuntimeError("Existing favorites or tags do not match this folder. Restore the previous chat map before syncing.")
 
-        storage.write_json(output, {"folderId": folder_id, "chats": chats})
+        storage.write_json(output, {"cacheVersion": CACHE_VERSION, "folderId": folder_id, "chats": chats})
         if not valid_ids:
             return
         if kept_favorites != favorites:

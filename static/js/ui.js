@@ -94,6 +94,14 @@ export function updateFavoriteStar(nodeId) {
     DOM.favoriteStar.innerText = isFav ? '★' : '☆';
 }
 
+const pad = n => String(n).padStart(2, '0');
+
+function formatLocalDate(value) {
+    const date = new Date(value);
+    if (!value || Number.isNaN(date.getTime())) return 'Unknown';
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 /**
  * Generates and sets a scoped Google Drive search URL for the chat file.
  * @param {object} chatData
@@ -105,7 +113,6 @@ export function updateSourceFileLink(chatData) {
     if (chatData.createdDate) {
         const created = new Date(chatData.createdDate);
         if (!isNaN(created.getTime())) {
-            const pad = (n) => String(n).padStart(2, '0');
             const formatDate = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
             const afterBound = new Date(created.getTime() - 24 * 60 * 60 * 1000);
             const beforeBound = new Date(created.getTime() + 2 * 24 * 60 * 60 * 1000);
@@ -163,8 +170,8 @@ export function updateDescriptionPanel(chatData, onRemoveTag) {
     DOM.descTitle.appendChild(titleLink);
 
     DOM.descContent.innerText = chatData.description || 'No description provided.';
-    DOM.createdDateEl.innerText = `Created: ${chatData.createdDate?.split('T')[0] ?? 'Unknown'}`;
-    DOM.modifiedDateEl.innerText = `Modified: ${chatData.modifiedDate?.split('T')[0] ?? 'Unknown'}`;
+    DOM.createdDateEl.innerText = `Created: ${formatLocalDate(chatData.createdDate)}`;
+    DOM.modifiedDateEl.innerText = `Modified: ${formatLocalDate(chatData.modifiedDate)}`;
     updateFavoriteStar(chatData.fileId);
     updateSourceFileLink(chatData);
     renderTagsForChat(chatData.fileId, onRemoveTag);

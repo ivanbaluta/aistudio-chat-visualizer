@@ -65,6 +65,7 @@ export async function loadAndRender() {
         DOM.loadingLabel.innerText = 'Could not load data. Reload the page to retry.';
         throw error;
     }
+    showChatDetails(state.currentOpenChatId);
     ui.populateTagFilter(onFilterChange);
     ui.populateTagAddSelect();
     filters.loadFiltersFromLocalStorage(() => ui.populateTagFilter(onFilterChange));
@@ -77,7 +78,7 @@ export async function loadAndRender() {
     }
 
     if (!state.network) {
-        graph.createNetworkGraph(handleGraphClick);
+        graph.createNetworkGraph(params => showChatDetails(params.nodes?.[0]));
     }
     onFilterChange();
 
@@ -197,22 +198,14 @@ function handleNewGlobalTag(event) {
 }
 
 /**
- * Vis.js click handler: displays details panel on node click or hides on background click.
- * @param {object} params
+ * Resolve the selection against the latest chat map, including after a sync.
+ * @param {string|null} [chatId]
  */
-function handleGraphClick(params) {
-    if (params.nodes?.length > 0) {
-        const nodeId = params.nodes[0];
-        state.currentOpenChatId = nodeId;
-        const chatData = state.fullChatData.find(c => c.fileId === nodeId);
-        if (!chatData) return;
-
-        ui.updateDescriptionPanel(chatData, removeChatTag);
-        DOM.descriptionPanel.classList.remove('hidden');
-    } else {
-        DOM.descriptionPanel.classList.add('hidden');
-        state.currentOpenChatId = null;
-    }
+function showChatDetails(chatId) {
+    const chat = chatId && state.fullChatData.find(c => c.fileId === chatId);
+    state.currentOpenChatId = chat?.fileId ?? null;
+    DOM.descriptionPanel.classList.toggle('hidden', !chat);
+    if (chat) ui.updateDescriptionPanel(chat, removeChatTag);
 }
 
 /**
@@ -245,7 +238,7 @@ function setupEventListeners() {
     DOM.manageTagsBtn.addEventListener('click', () => ui.openTagManager(removeGlobalTag));
     DOM.closeModalBtn.addEventListener('click', () => DOM.tagManagerModal.classList.add('hidden'));
     DOM.newGlobalTagInput.addEventListener('keyup', handleNewGlobalTag);
-    DOM.closeDescPanelBtn.addEventListener('click', () => DOM.descriptionPanel.classList.add('hidden'));
+    DOM.closeDescPanelBtn.addEventListener('click', () => showChatDetails(null));
     DOM.favoriteStar.addEventListener('click', handleFavoriteToggle);
     DOM.addTagSelect.addEventListener('change', handleAddTagToChat);
     DOM.refreshDataBtn.addEventListener('click', handleRefreshClick);

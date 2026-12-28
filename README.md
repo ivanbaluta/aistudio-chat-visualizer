@@ -21,7 +21,7 @@ This tool reads your chat history from the "Google AI Studio" folder on your Goo
     *   Filter by tags from a dropdown list.
     *   Display only favorite chats.
     *   Display only chats that have branches.
-    *   Filter by last modification date.
+    *   Filter by last modification date. Both dates are inclusive and use the same local time zone as the details panel.
 *   **Tagging system:**
     *   Centralized management of all tags through a convenient modal window.
     *   Assign tags to any chat from the existing list.
@@ -41,6 +41,8 @@ Your data privacy is the highest priority. This application is designed with a "
 ### Sync and local data
 
 The first sync requires exactly one accessible folder named "Google AI Studio". Later syncs use the folder ID saved in `chat_data.json`. If the folder was renamed or access changed, restore its name or access before retrying. The app will not switch to another folder automatically.
+
+The first sync after upgrading re-downloads chats with an unknown parent source or potentially incomplete lists of child branches. Later syncs recheck inferred parents against the current branches without downloading unchanged chats again. If the open chat changes, its details update after sync. If it disappears, the panel closes.
 
 Favorites stay in `favorites.json`. The first change to tags or their assignments saves both in `tag_data.json`, including when sync removes assignments for deleted chats. The original `tags.json` and `all_tags.json` stay untouched. Once `tag_data.json` exists, back it up along with `favorites.json` and `chat_data.json`.
 

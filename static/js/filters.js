@@ -21,6 +21,12 @@ export function getActiveFilters() {
     };
 }
 
+// Date-only strings parse as UTC. Build local calendar boundaries even on 23- or 25-hour days.
+function localMidnight(date, dayOffset = 0) {
+    const [year, month, day] = date.split('-').map(Number);
+    return new Date(year, month - 1, day + dayOffset);
+}
+
 /**
  * Applies search text, tags, favorites, branch, and date filters to the full dataset.
  * @param {object} filters
@@ -29,6 +35,8 @@ export function getActiveFilters() {
 export function applyFilters(filters) {
     const hasTagFilter = Boolean(filters.selectedTags?.size);
     const isAndMode = filters.tagMatchMode === 'AND';
+    const start = filters.startDate && localMidnight(filters.startDate);
+    const endExclusive = filters.endDate && localMidnight(filters.endDate, 1);
 
     return state.fullChatData.filter(chat => {
         let tagMatch = true;
@@ -45,11 +53,9 @@ export function applyFilters(filters) {
         const favoriteMatch = !filters.showFavorites || state.favoriteIds.has(chat.fileId);
         const branchMatch = !filters.showHasBranches || (chat.parent !== null || (chat.children?.length ?? 0) > 0);
         let dateMatch = true;
-        if (filters.startDate) dateMatch = new Date(chat.modifiedDate) >= new Date(filters.startDate);
-        if (dateMatch && filters.endDate) {
-            const end = new Date(filters.endDate);
-            end.setHours(23, 59, 59, 999);
-            dateMatch = new Date(chat.modifiedDate) <= end;
+        if (start || endExclusive) {
+            const modified = Date.parse(chat.modifiedDate);
+            dateMatch = (!start || modified >= start) && (!endExclusive || modified < endExclusive);
         }
         return tagMatch && searchMatch && favoriteMatch && branchMatch && dateMatch;
     });

@@ -60,6 +60,8 @@ def handle_favorites():
                 or not isinstance(body.get("favorite"), bool)):
             return error_response("Expected a chat ID and a boolean favorite value.")
         chat_id = body["chatId"]
+        if body["favorite"] and not storage.chat_exists(BASE_DIR, chat_id):
+            return error_response("This chat no longer exists. Reload the page.", 409)
         if body["favorite"] != (chat_id in favorites):
             if body["favorite"]:
                 favorites.append(chat_id)
@@ -92,6 +94,8 @@ def handle_tags():
             if not storage.valid_id(chat_id) or not isinstance(body.get("assigned"), bool):
                 return error_response("Expected a chat ID and a boolean assigned value.")
             if body["assigned"]:
+                if not storage.chat_exists(BASE_DIR, chat_id):
+                    return error_response("This chat no longer exists. Reload the page.", 409)
                 if tag not in catalog:
                     return error_response("This tag no longer exists. Reload the page.", 409)
                 current = tags.setdefault(chat_id, [])
