@@ -1,19 +1,7 @@
-venv/
-__pycache__/
-*.pyc
-.git
-.gitignore
-credentials.json
-token.json
-chat_data.json
-favorites.json
-tags.json
-all_tags.json
-tag_data.json
-.chat-state.lock
-.chat-state.active
-.chat-sync.lock
-.chat-sync.active
-*.json.*.tmp
-tests/
-.github/
+# Keep credentials, chat data and scratch files out of the build context.
+*
+!requirements.txt
+!read_chats.py
+!server.py
+!storage.py
+!static/

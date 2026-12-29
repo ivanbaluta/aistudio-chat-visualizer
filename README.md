@@ -1,7 +1,7 @@
 # AI Studio Chat Visualizer
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Python Version](https://img.shields.io/badge/python-3.10+-blue.svg)
+![Python Version](https://img.shields.io/badge/python-3.12+-blue.svg)
 ![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)
 
 > While working extensively with Google AI Studio, I found it difficult to keep track of dozens of branching conversations. This tool was created to solve that problem by providing a clear and convenient way to navigate the tree of my ideas.
@@ -31,12 +31,11 @@ This tool reads your chat history from the "Google AI Studio" folder on your Goo
 
 ## 🔒 Privacy & Security
 
-Your data privacy is the highest priority. This application is designed with a "your data is your own" philosophy.
+The visualizer runs locally and connects directly to Google for sign-in and read-only access to Drive. The chat map, favorites and tags are stored in JSON files in the project folder.
 
-*   **Runs entirely locally:** The application runs **100% on your local machine**. Your data never leaves your computer and is not sent to any third-party servers.
-*   **Direct Google Authentication:** The login process occurs directly between your computer and Google. No intermediary servers are involved.
-*   **Local storage:** All processed information—the chat map, your list of favorites, and your tags—is stored in simple JSON files within the project folder on your own disk.
-*   **Fully Open-Source:** You can review the code yourself to verify that it performs no hidden actions to send your data online.
+The Docker build excludes local credentials and chat data. Docker Compose mounts the project folder at runtime so the app can use those files.
+
+Keep credentials, tokens and chat data out of public issues. See the [security policy](SECURITY.md) to report a vulnerability privately.
 
 ### Sync and local data
 
@@ -60,7 +59,7 @@ There are two ways to run this application: using Docker (recommended) or manual
 
 ### Step 1: Common Prerequisites (for both methods)
 
-Both methods require **Python 3.10 or later** on the host for the initial Google sign-in.
+Both methods require **Python 3.12 or later** on the host for the initial Google sign-in.
 
 **1. Clone the repository:**
 
