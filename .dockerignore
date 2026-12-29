@@ -4,4 +4,14 @@
 !read_chats.py
 !server.py
 !storage.py
-!static/
+!static/favicon.png
+!static/index.html
+!static/script.js
+!static/style.css
+!static/vis-network.min.js
+!static/js/api.js
+!static/js/dom.js
+!static/js/filters.js
+!static/js/graph.js
+!static/js/state.js
+!static/js/ui.js
