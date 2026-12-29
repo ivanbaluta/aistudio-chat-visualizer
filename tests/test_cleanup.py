@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import storage
 from read_chats import save_sync
 
 
@@ -20,6 +21,15 @@ def block_cleanup(pattern):
         return unlink(path, **kwargs)
 
     return patch.object(Path, "unlink", unlink_unlocked)
+
+
+def block_replace(blocked, error):
+    def replace_unlocked(source, target):
+        if Path(target) == blocked:
+            raise error
+        replace(source, target)
+
+    return patch("storage.os.replace", side_effect=replace_unlocked)
 
 
 class TestSyncCleanup(unittest.TestCase):
@@ -83,16 +93,11 @@ class TestSyncCleanup(unittest.TestCase):
         root = self.output.parent
         error = PermissionError(f"Cannot replace {blocked.name}")
 
-        def replace_unlocked(source, target):
-            if Path(target) == blocked:
-                raise error
-            replace(source, target)
-
         def snapshot():
             return {path.name: path.read_bytes() for path in root.glob("*.json")}
 
         before = snapshot()
-        with patch("storage.os.replace", side_effect=replace_unlocked), self.assertRaises(PermissionError) as raised:
+        with block_replace(blocked, error), self.assertRaises(PermissionError) as raised:
             self.sync("a")
         self.assertIs(raised.exception, error)
         self.assertEqual(snapshot(), before)
@@ -109,6 +114,36 @@ class TestSyncCleanup(unittest.TestCase):
     def test_failed_tag_write_restores_chat_map_and_favorites(self):
         self.assert_rollback_and_retry(self.tags)
 
+    def test_restore_rolls_back_new_and_existing_files_in_any_order(self):
+        updates = {self.output: {"chats": []}, self.favorites: [], self.tags: {"tags": {}, "allTags": []}}
+        originals = {path: path.read_bytes() for path in updates}
+        for missing in ((self.output,), (self.favorites,), tuple(updates)):
+            with self.subTest(missing=missing):
+                for path in missing:
+                    path.unlink()
+                with block_replace(self.tags, PermissionError()), self.assertRaises(PermissionError):
+                    storage.write_sync_files(updates)
+                for path, original in originals.items():
+                    if path in missing:
+                        self.assertFalse(path.exists())
+                        path.write_bytes(original)
+                    else:
+                        self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(list(self.output.parent.glob("*.tmp")))
+
+    def test_failed_rollback_reports_new_file_and_still_restores_original(self):
+        self.favorites.unlink()
+        error = PermissionError("Cannot replace tags")
+        with (
+            block_replace(self.tags, error),
+            block_cleanup("favorites.json"),
+            self.assertRaisesRegex(RuntimeError, "Remove newly created favorites.json") as raised,
+        ):
+            storage.write_sync_files({self.output: {"chats": []}, self.favorites: [], self.tags: {}})
+        self.assertIs(raised.exception.__cause__, error)
+        self.assertEqual(self.output.read_bytes(), self.previous)
+        self.assertEqual(self.favorites.read_bytes(), b"[]")
+
     def test_failed_backup_cleanup_warns_and_preserves_successful_sync(self):
         with block_cleanup("chat_data.json.*.tmp"), self.assertLogs("storage", level="WARNING") as logs:
             self.sync("a")
@@ -122,8 +157,8 @@ class TestSyncCleanup(unittest.TestCase):
     def test_failed_temp_cleanup_preserves_the_write_error(self):
         error = OSError("Cannot replace chat map")
         with (
-            patch("storage.os.replace", side_effect=error),
-            block_cleanup("*.tmp"),
+            block_replace(self.output, error),
+            block_cleanup("chat_data.json.*.tmp"),
             self.assertLogs("storage", level="WARNING") as logs,
             self.assertRaises(OSError) as raised,
         ):

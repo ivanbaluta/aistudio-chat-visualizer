@@ -6,7 +6,7 @@ COPY requirements.txt .
 
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY read_chats.py server.py storage.py ./
+COPY read_chats.py server.py storage.py backups.py ./
 COPY static/ ./static/
 
 EXPOSE 5000

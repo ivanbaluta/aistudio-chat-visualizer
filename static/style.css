@@ -47,8 +47,10 @@ body, html {
 }
 
 #filter-panel {
-    max-width: 420px;
-    min-width: 380px;
+    max-width: min(420px, 100% - 30px);
+    min-width: min(380px, 100% - 30px);
+    max-height: calc(100% - 80px);
+    overflow-y: auto;
     position: absolute;
     top: 15px;
     left: 15px;
@@ -302,12 +304,110 @@ body, html {
     bottom: 15px;
     left: 15px;
     z-index: 10;
+}
+
+#manage-tags-btn, #backups-btn, .backup-dialog button {
     padding: 8px 12px;
     cursor: pointer;
     background-color: #fff;
     border: 1px solid var(--medium-gray);
     border-radius: var(--border-radius-sm);
     font-size: 14px;
+}
+
+#backups-btn:hover, .backup-dialog button:hover {
+    background: var(--light-gray);
+}
+
+.backup-dialog {
+    width: min(540px, 100% - 24px);
+    border: none;
+    border-radius: 12px;
+    padding: 20px;
+    color: var(--text-color-dark);
+    box-shadow: var(--panel-shadow);
+    font-size: 14px;
+    line-height: 1.5;
+    overscroll-behavior: contain;
+}
+
+.backup-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.5);
+}
+
+.backup-dialog h1 {
+    margin: 0;
+    font-size: 22px;
+}
+
+.backup-dialog form, #backup-list li {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    justify-content: space-between;
+}
+
+#restore-dialog form {
+    justify-content: flex-end;
+}
+
+.backup-dialog button.backup-primary {
+    border-color: #185abc;
+    background: #185abc;
+    color: #fff;
+}
+
+.backup-dialog button.backup-primary:hover {
+    background: #13468f;
+}
+
+.backup-dialog button:disabled, #backups-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+#backup-list {
+    margin: 14px 0 0;
+    padding: 0;
+    max-height: min(50vh, 28rem);
+    overflow-y: auto;
+}
+
+#backup-list li {
+    border-top: 1px solid var(--medium-gray);
+    padding: 12px 2px;
+}
+
+#backup-list[inert] button {
+    opacity: 0.6;
+}
+
+#backup-list li > div {
+    flex: 1 1 16rem;
+}
+
+#backup-list time {
+    font-weight: 600;
+}
+
+#backup-list small {
+    display: block;
+    color: #555;
+    font-size: 13px;
+}
+
+#backup-list small, #restore-details {
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+
+#backup-warning, #restore-warning, #backup-status.error {
+    color: #9e312d;
+}
+
+#restore-warning:empty, #backup-list:empty {
+    display: none;
 }
 
 #tag-manager-modal {

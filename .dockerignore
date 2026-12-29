@@ -4,6 +4,7 @@
 !read_chats.py
 !server.py
 !storage.py
+!backups.py
 !static/favicon.png
 !static/index.html
 !static/script.js

@@ -14,13 +14,21 @@ import * as ui from './js/ui.js';
 
 const POLL_INTERVAL_MS = 1000;
 const SYNC_STALL_MS = 5 * 60_000;
+const LOAD_ERROR = 'Could not load data. Reload the page or open Backups to restore a copy.';
 let busy = false;
+let backupFolderKnown = false;
+const restores = window.BroadcastChannel ? new window.BroadcastChannel('aistudio-visualizer-restored') : null;
+// Reload other tabs so their controls cannot keep editing the previous snapshot.
+if (restores) restores.onmessage = () => window.location.reload();
 
 // A late response must not replace a newer snapshot in the same tab.
 function setBusy(value) {
     busy = value;
     DOM.refreshDataBtn.disabled = busy;
+    DOM.backupsBtn.disabled = busy;
+    DOM.backupList.inert = busy;
     const disabled = busy || !state.dataReady;
+    DOM.createBackupBtn.disabled = disabled || !backupFolderKnown;
     DOM.manageTagsBtn.disabled = disabled;
     DOM.newGlobalTagInput.readOnly = disabled;
     DOM.addTagSelect.disabled = disabled;
@@ -65,7 +73,7 @@ export async function loadAndRender() {
     try {
         await api.loadInitialData();
     } catch (error) {
-        DOM.loadingLabel.innerText = 'Could not load data. Reload the page to retry.';
+        DOM.loadingLabel.innerText = LOAD_ERROR;
         throw error;
     }
     clearTimeout(state.debounceTimer);
@@ -137,6 +145,55 @@ async function handleRefreshClick() {
     }
 }
 
+async function showBackups(create = false) {
+    if (busy || (create && (!state.dataReady || !backupFolderKnown))) return;
+    if (!create) {
+        backupFolderKnown = false;
+        DOM.backupList.replaceChildren();
+        DOM.backupWarning.hidden = true;
+        DOM.backupsDialog.showModal();
+    }
+    setBusy(true);
+    ui.showBackupStatus(create ? 'Creating backup...' : 'Loading backups...');
+    let created = false;
+    try {
+        if (create) {
+            await api.createBackup();
+            created = true;
+        }
+        const result = await api.listBackups();
+        backupFolderKnown = result.folderKnown;
+        ui.renderBackups(result, restoreBackup);
+        ui.showBackupStatus(created ? 'Backup created.' : result.backups.length ? '' : 'No backups available.');
+    } catch (error) {
+        ui.showBackupStatus(created ? `Backup created. Could not refresh the list. ${error.message}` : error.message, true);
+    } finally {
+        setBusy(false);
+    }
+}
+
+async function restoreBackup(id) {
+    if (busy) return;
+    DOM.restoreDialog.close();
+    setBusy(true);
+    ui.showBackupStatus('Restoring backup...');
+    let restored = false;
+    try {
+        await api.restoreBackup(id, backupFolderKnown);
+        restored = true;
+        restores?.postMessage('restored');
+        await loadAndRender();
+    } catch (error) {
+        if (error.restoreUncertain) restores?.postMessage('reload');
+        ui.showBackupStatus(restored ? 'Backup restored. Reload the page to view your data.' : error.message, true);
+        return;
+    } finally {
+        setBusy(false);
+    }
+    DOM.backupsDialog.close();
+    ui.showNotification('Backup restored.', 'success');
+}
+
 async function saveChange(request, onSaved) {
     if (busy || !state.dataReady) return;
     setBusy(true);
@@ -145,7 +202,12 @@ async function saveChange(request, onSaved) {
         onSaved();
         updateGraph();
     } catch (error) {
-        ui.showNotification(error.message, 'error');
+        if (state.dataReady) {
+            ui.showNotification(error.message, 'error');
+        } else {
+            DOM.tagManagerModal.classList.add('hidden');
+            ui.showNotification(error.message, 'error', 0);
+        }
     } finally {
         setBusy(false);
     }
@@ -244,6 +306,8 @@ function setupEventListeners() {
     DOM.favoriteStar.addEventListener('click', handleFavoriteToggle);
     DOM.addTagSelect.addEventListener('change', handleAddTagToChat);
     DOM.refreshDataBtn.addEventListener('click', handleRefreshClick);
+    DOM.backupsBtn.addEventListener('click', () => showBackups());
+    DOM.createBackupBtn.addEventListener('click', () => showBackups(true));
 }
 
 /**
@@ -255,7 +319,8 @@ async function initialize() {
     try {
         await loadAndRender();
     } catch (error) {
-        ui.showNotification(error.message, 'error');
+        // On small screens the filter panel can cover the message in the graph.
+        ui.showNotification(error instanceof SyntaxError ? LOAD_ERROR : error.message, 'error', 0);
         console.error("Initialization Error:", error);
     } finally {
         setBusy(false);

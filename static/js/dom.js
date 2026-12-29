@@ -31,6 +31,16 @@ export const DOM = {
     newGlobalTagInput: document.getElementById('new-global-tag-input'),
     refreshDataBtn: document.getElementById('refresh-data-btn'),
     refreshSpinner: document.getElementById('refresh-spinner'),
+    backupsBtn: document.getElementById('backups-btn'),
+    backupsDialog: document.getElementById('backups-dialog'),
+    createBackupBtn: document.getElementById('create-backup-btn'),
+    backupStatus: document.getElementById('backup-status'),
+    backupWarning: document.getElementById('backup-warning'),
+    backupList: document.getElementById('backup-list'),
+    restoreDialog: document.getElementById('restore-dialog'),
+    restoreDetails: document.getElementById('restore-details'),
+    restoreWarning: document.getElementById('restore-warning'),
+    confirmRestoreBtn: document.getElementById('confirm-restore-btn'),
     clearFiltersBtn: document.getElementById('clear-filters-btn'),
     notificationBar: document.getElementById('notification-bar')
 };

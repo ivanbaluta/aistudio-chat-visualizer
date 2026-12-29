@@ -26,6 +26,7 @@ This tool reads your chat history from the "Google AI Studio" folder on your Goo
     *   Centralized management of all tags through a convenient modal window.
     *   Assign tags to any chat from the existing list.
 *   **Favorites:** Mark important chats with a star for quick access.
+*   **Local backups:** Save or restore the chat map, favorites and tags from the **Backups** dialog.
 *   **Full chat details:** A side panel displays the title, description, creation/modification dates, and a list of tags for each chat.
 *   **Quick source access:** A direct link from the side panel to the chat file in Google Drive for easy management.
 
@@ -49,9 +50,23 @@ After a crash, retry from the same platform first. An empty lock file may belong
 
 When upgrading an older cache, the first sync re-downloads chats with an unknown parent source, potentially incomplete lists of child branches, or names ending in `.txt`, `.json`, or `.lock`. Later syncs recheck inferred parents against the current branches without downloading unchanged chats again. If the open chat changes, its details update after sync. If it disappears, the panel closes.
 
-Favorites stay in `favorites.json`. The first change to tags or their assignments saves both in `tag_data.json`, including when sync removes assignments for deleted chats. The original `tags.json` and `all_tags.json` stay untouched. Once `tag_data.json` exists, back it up along with `favorites.json` and `chat_data.json`.
+Favorites stay in `favorites.json`. The first change to tags or their assignments saves both in `tag_data.json`, including when sync removes assignments for deleted chats. The original `tags.json` and `all_tags.json` stay untouched.
 
-After upgrading, restart the server and reload any open tabs. The app now saves one change at a time. If a data file cannot be read, restore it from a backup and reload the page before editing.
+### Back up and restore local data
+
+After upgrading, restart the server and reload any open tabs. Choose **Backups** next to **Refresh Data from Drive**, then **Create backup** to save your current state. Each JSON snapshot contains the chat map, favorites, tag list and tag assignments, including tags read from the legacy files. Chat contents, Google credentials, tokens and browser filters are excluded.
+
+The app saves the previous state before a sync, edit or restore changes existing data. Unchanged data creates no automatic backup. The app keeps up to 30 automatic snapshots and retains manual copies until you remove them. New copies are numbered in creation order so a clock change cannot cause the newest backup to be deleted. If the backup cannot be written, the change stops.
+
+1. Open **Backups** even if the graph fails to load. Check the time, reason and counts. The short ID distinguishes copies made in the same second.
+2. Select **Restore** and review the confirmation. Restoring replaces all three local data files. It does not contact Google Drive. Wait for any running sync to finish first.
+3. Select **Restore backup**. To undo the change, restore the **Before restore** snapshot. A later sync will reflect the current contents of Drive again.
+
+The app skips damaged snapshots and rejects a backup from a different known Drive folder. If the current map is missing or unreadable, check the source Drive folder ID in the list and confirmation dialog. When the current files are too damaged to create a usable snapshot, the app keeps their original bytes in a separate `backups/recovery-*` directory for manual recovery.
+
+Other tabs reload when notified of a restore. The server uses `.chat-restore.json` to reject edits from tabs that still have the old data. If a restore is interrupted or a tab asks you to reload, refresh the page before editing.
+
+The `backups/` folder lives in the project directory on the host, including when you use Docker Compose. These files contain private chat metadata. Keep a separate copy on another disk to protect against disk failure. When moving snapshots, keep their original filenames so the app can check their integrity.
 
 ## 🛠️ Setup & Installation
 

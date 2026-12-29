@@ -3,6 +3,7 @@ import traceback
 import threading
 from pathlib import Path
 
+import backups
 import read_chats
 import storage
 from flask import Flask, request, jsonify, send_from_directory
@@ -13,6 +14,7 @@ app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024  # Limit request payloads to 
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+RESTORE_HEADER = "X-Restore-Version"
 
 
 def error_response(message, status=400):
@@ -22,6 +24,22 @@ def error_response(message, status=400):
 @app.errorhandler(storage.EmptyLockMarker)
 def empty_lock_marker(error):
     return error_response(str(error), 503)
+
+
+@app.errorhandler(storage.SyncBusy)
+def sync_busy(error):
+    return error_response(str(error), 409)
+
+
+@app.errorhandler(backups.BackupError)
+def backup_error(error):
+    return error_response(str(error), error.status)
+
+
+@app.errorhandler(storage.RollbackError)
+def rollback_error(error):
+    app.logger.exception("Rollback failed")
+    return error_response(str(error), 500)
 
 
 @app.errorhandler(OSError)
@@ -43,15 +61,29 @@ def serve_static_files(path):
     """Serves static files (CSS, JS, favicon, etc.)."""
     return send_from_directory(STATIC_DIR, path)
 
+def state_response(response):
+    """Tag each part of a snapshot while the caller still holds the state lock."""
+    response.headers[RESTORE_HEADER] = backups.restore_version(BASE_DIR)
+    response.cache_control.no_store = True
+    return response
+
+
+def stale_edit():
+    # Old clients without a version can edit only until the first restore.
+    if request.headers.get(RESTORE_HEADER, "0") != backups.restore_version(BASE_DIR):
+        return jsonify(status="error", code="stale_restore",
+                       message="A backup was restored. Reload the page before editing."), 409
+
+
 @app.route('/chat_data.json')
 def serve_chat_data():
     """Serves the generated chat data JSON file."""
     # Do not expose a map that may still be rolled back, or stream an open file on Windows.
     with storage.locked(BASE_DIR):
         snapshot = read_chats.read_chat_map(BASE_DIR / "chat_data.json")
-    if snapshot is None:
-        return jsonify({"chats": [], "message": "Chat data not found. Please refresh data."}), 404
-    return app.response_class(snapshot, mimetype="application/json", headers={"Cache-Control": "no-cache"})
+        if snapshot is None:
+            return state_response(jsonify(chats=[], message="Chat data not found. Please refresh data.")), 404
+        return state_response(app.response_class(snapshot, mimetype="application/json"))
 
 # --- API Endpoints ---
 
@@ -60,7 +92,9 @@ def handle_favorites():
     with storage.locked(BASE_DIR):
         favorites = storage.read_favorites(BASE_DIR)
         if request.method != "PATCH":
-            return jsonify(favorites)
+            return state_response(jsonify(favorites))
+        if conflict := stale_edit():
+            return conflict
 
         body = request.get_json(silent=True)
         if (not isinstance(body, dict) or not storage.valid_id(body.get("chatId"))
@@ -74,7 +108,7 @@ def handle_favorites():
                 favorites.append(chat_id)
             else:
                 favorites = [item for item in favorites if item != chat_id]
-            storage.write_json(BASE_DIR / "favorites.json", favorites)
+            backups.save_changes(BASE_DIR, {BASE_DIR / "favorites.json": favorites}, "favorites")
         return jsonify(favorites=favorites)
 
 
@@ -87,10 +121,12 @@ def handle_tags():
         tags, catalog = data["tags"], data["allTags"]
         if request.method != "PATCH":
             if request.path == "/api/tags":
-                return jsonify(tags)
+                return state_response(jsonify(tags))
             if request.path == "/api/all-tags":
-                return jsonify(catalog)
-            return jsonify(data)
+                return state_response(jsonify(catalog))
+            return state_response(jsonify(data))
+        if conflict := stale_edit():
+            return conflict
 
         body = request.get_json(silent=True)
         if not isinstance(body, dict) or not storage.valid_tag(body.get("tag")):
@@ -122,8 +158,27 @@ def handle_tags():
                 for chat_id, current in tags.items():
                     tags[chat_id] = [item for item in current if item != tag]
 
-        storage.write_json(BASE_DIR / "tag_data.json", data)
+        backups.save_changes(BASE_DIR, {BASE_DIR / "tag_data.json": data}, "tags")
         return jsonify(data)
+
+
+@app.route("/api/backups", methods=["GET", "POST"])
+def handle_backups():
+    if request.method == "POST" and request.get_json(silent=True) != {}:
+        return error_response("Send an empty JSON object to create a backup.")
+    with storage.locked(BASE_DIR):
+        if request.method == "POST":
+            return jsonify(backup=backups.create(BASE_DIR)), 201
+        return jsonify(backups.list_backups(BASE_DIR))
+
+
+@app.post("/api/backups/restore")
+def restore_backup():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("confirmed") is not True:
+        return error_response("Confirm the restore and select a backup.")
+    backups.restore(BASE_DIR, body.get("id"), require_folder_match=body.get("folderKnown") is True)
+    return jsonify(status="success")
 
 
 # --- Background Sync Management ---

@@ -30,6 +30,67 @@ export function showNotification(message, type, duration = 5000) {
     }
 }
 
+export function showBackupStatus(message, failed = false) {
+    if (!DOM.backupsDialog.open) {
+        if (message) showNotification(message, failed ? 'error' : 'success');
+        return;
+    }
+    DOM.backupStatus.textContent = message;
+    DOM.backupStatus.classList.toggle('error', failed);
+}
+
+const backupReasons = {
+    manual: 'Manual',
+    sync: 'Before sync',
+    favorites: 'Before favorites changed',
+    tags: 'Before tags changed',
+    restore: 'Before restore'
+};
+
+export function renderBackups({ backups, invalidCount, folderKnown }, onRestore) {
+    DOM.backupList.replaceChildren();
+    const warnings = [];
+    if (!state.dataReady || !folderKnown) warnings.push('Creating a backup requires a readable chat map, favorites and tags.');
+    if (invalidCount) warnings.push(`Unreadable backups skipped: ${invalidCount}.`);
+    DOM.backupWarning.hidden = !warnings.length;
+    DOM.backupWarning.textContent = warnings.join(' ');
+    // Multiple snapshots can share the same local timestamp, reason and counts.
+    const ids = backups.map(backup => backup.id);
+    const distinctIds = new Set(ids).size;
+    let labelLength = 8;
+    while (new Set(ids.map(id => id.slice(-labelLength))).size < distinctIds) labelLength += 4;
+
+    for (const backup of backups) {
+        const date = new Date(backup.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+        const reason = backupReasons[backup.reason];
+        const label = `#${backup.id.slice(-labelLength)}`;
+        const counts = `Chats: ${backup.chats} · Favorites: ${backup.favorites} · Tags: ${backup.tags}`;
+        const folder = !folderKnown && backup.folderId ? `\nDrive folder ID: ${backup.folderId}` : '';
+        const summary = `${label} · ${counts}${folder}`;
+        const row = document.createElement('li');
+        const info = document.createElement('div');
+        const heading = document.createElement('time');
+        heading.dateTime = backup.createdAt;
+        heading.textContent = date;
+        const details = document.createElement('small');
+        details.textContent = summary;
+        info.append(heading, ` · ${reason}`, details);
+        const restore = document.createElement('button');
+        restore.type = 'button';
+        restore.textContent = 'Restore';
+        restore.ariaLabel = `Restore backup ${label} from ${date} (${reason})`;
+        restore.addEventListener('click', () => {
+            DOM.restoreDetails.textContent = `${date} · ${reason}\n${summary}`;
+            DOM.restoreWarning.textContent = folderKnown ? '' :
+                'The current Drive folder could not be verified. Only restore a backup you recognize.';
+            DOM.confirmRestoreBtn.onclick = () => onRestore(backup.id);
+            DOM.restoreDialog.showModal();
+        });
+        row.append(info, restore);
+        DOM.backupList.appendChild(row);
+    }
+}
+
 /**
  * Renders tag filter chips in the sidebar filter section.
  * @param {Function} [onFilterChange]

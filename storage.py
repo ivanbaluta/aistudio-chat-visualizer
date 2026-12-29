@@ -23,11 +23,19 @@ _missing = object()
 _SYNC_BUSY = "A sync is already in progress. Please retry later."
 
 
+class SyncBusy(RuntimeError):
+    """Another process owns the sync lock."""
+
+
+class RollbackError(RuntimeError):
+    """Some of the original files need manual recovery."""
+
+
 class EmptyLockMarker(RuntimeError):
     """The lock owner is unknown, so automatic recovery is unsafe."""
 
 
-def _cleanup(path: Path):
+def cleanup(path: Path):
     """Keep the original write or rollback result even if cleanup fails."""
     try:
         path.unlink(missing_ok=True)
@@ -70,7 +78,7 @@ def _claim_marker(marker: Path, *, wait: bool):
             if platform == sys.platform:
                 return None
             if not wait:
-                raise RuntimeError(_SYNC_BUSY) from None
+                raise SyncBusy(_SYNC_BUSY) from None
             if time.monotonic() >= deadline:
                 raise TimeoutError("Local data is busy. Please retry later.") from None
             time.sleep(0.05)
@@ -85,7 +93,7 @@ def _shared_lock(path: Path, *, wait: bool):
         except OSError as error:
             if wait or error.errno not in (errno.EACCES, errno.EAGAIN):
                 raise
-            raise RuntimeError(_SYNC_BUSY) from error
+            raise SyncBusy(_SYNC_BUSY) from error
 
         marker = path.with_suffix(".active")
         owner = _claim_marker(marker, wait=wait)
@@ -95,7 +103,7 @@ def _shared_lock(path: Path, *, wait: bool):
                     owner.write(sys.platform)
             yield
         finally:
-            _cleanup(marker)
+            cleanup(marker)
 
 
 @contextmanager
@@ -126,7 +134,7 @@ def write_json(path: Path, data):
             os.fsync(tmp.fileno())
         os.replace(tmp.name, path)
     finally:
-        _cleanup(Path(tmp.name))
+        cleanup(Path(tmp.name))
 
 
 def write_sync_files(updates: dict[Path, object]):
@@ -135,12 +143,16 @@ def write_sync_files(updates: dict[Path, object]):
     written = []
     *earlier, last = updates
     try:
-        # Only the last write can create a file (first sync or first tag migration).
         # Stage the original bytes before publishing so rollback needs no extra file space.
         for path in earlier:
+            try:
+                original = path.read_bytes()
+            except FileNotFoundError:
+                # Restoring into a partial or empty data directory can create several files.
+                continue
             with _temporary_file(path) as tmp:
                 backups[path] = Path(tmp.name)
-                tmp.write(path.read_bytes())
+                tmp.write(original)
                 tmp.flush()
                 os.fsync(tmp.fileno())
 
@@ -151,22 +163,29 @@ def write_sync_files(updates: dict[Path, object]):
     except BaseException as error:
         failed = []
         for path in reversed(written):
-            backup = backups.pop(path)
+            backup = backups.pop(path, None)
             try:
-                os.replace(backup, path)
+                if backup is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, path)
             except OSError:
-                failed.append(backup.name)
+                if backup is None:
+                    failed.append(f"Remove newly created {path.name}.")
+                else:
+                    failed.append(f"Restore {path.name} from {backup.name}.")
         if failed:
-            raise RuntimeError("Sync failed. Restore the original files from " + ", ".join(failed)) from error
+            raise RollbackError("Save failed and rollback was incomplete. " + " ".join(failed)) from error
         raise
     finally:
         for backup in backups.values():
-            _cleanup(backup)
+            cleanup(backup)
 
 
-def _read(path: Path, default):
+def read_json(path: Path, default):
     try:
-        with path.open(encoding="utf-8") as file:
+        # Match the sync reader, including UTF-8 files with a byte order mark.
+        with path.open("rb") as file:
             return json.load(file)
     except FileNotFoundError:
         return default
@@ -182,7 +201,7 @@ def valid_tag(value):
 
 def chat_exists(directory: Path, chat_id: str) -> bool:
     """Check the current map under the same lock as sync and the pending edit."""
-    data = _read(directory / "chat_data.json", _missing)
+    data = read_json(directory / "chat_data.json", _missing)
     if data is _missing:
         return False
     if not isinstance(data, dict) or not isinstance(data.get("chats"), list):
@@ -191,7 +210,10 @@ def chat_exists(directory: Path, chat_id: str) -> bool:
 
 
 def read_favorites(directory: Path) -> list[str]:
-    favorites = _read(directory / "favorites.json", [])
+    return validate_favorites(read_json(directory / "favorites.json", []))
+
+
+def validate_favorites(favorites) -> list[str]:
     if not isinstance(favorites, list) or not all(map(valid_id, favorites)):
         raise ValueError("Invalid favorites.json")
     return favorites
@@ -199,13 +221,17 @@ def read_favorites(directory: Path) -> list[str]:
 
 def read_tag_data(directory: Path) -> dict:
     """Read legacy files only until the first successful write of tag_data.json."""
-    data = _read(directory / "tag_data.json", _missing)
+    data = read_json(directory / "tag_data.json", _missing)
     legacy = data is _missing
     if legacy:
         data = {
-            "tags": _read(directory / "tags.json", {}),
-            "allTags": _read(directory / "all_tags.json", []),
+            "tags": read_json(directory / "tags.json", {}),
+            "allTags": read_json(directory / "all_tags.json", []),
         }
+    return validate_tag_data(data, legacy=legacy)
+
+
+def validate_tag_data(data, *, legacy=False) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("tags"), dict):
         raise ValueError("Invalid tag assignments")
     if not isinstance(data.get("allTags"), list) or not all(map(valid_tag, data["allTags"])):

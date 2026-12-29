@@ -29,6 +29,8 @@ export const API = {
     tags: '/api/tags',
     allTags: '/api/all-tags',
     chatData: 'chat_data.json',
+    backups: '/api/backups',
+    restoreBackup: '/api/backups/restore',
     refreshData: '/api/refresh-data',
     refreshStatus: '/api/refresh-status'
 };

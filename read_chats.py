@@ -14,6 +14,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 
+import backups
 import storage
 
 # --- Configuration ---
@@ -364,7 +365,7 @@ def save_sync(output: Path, previous: bytes | None, folder_id: str, chats: list[
         if valid_ids and kept_tags != data["tags"]:
             data["tags"] = kept_tags
             updates[directory / "tag_data.json"] = data
-        storage.write_sync_files(updates)
+        backups.save_changes(directory, updates, "sync")
 
 
 # --- Main Execution ---

@@ -16,6 +16,30 @@
 
     <button id="manage-tags-btn">Manage Tags</button>
 
+    <dialog id="backups-dialog" class="backup-dialog" aria-labelledby="backups-title">
+        <form method="dialog">
+            <h1 id="backups-title">Backups</h1>
+            <button autofocus>Close</button>
+        </form>
+        <p>Changes are backed up on this computer. The app keeps up to 30 automatic backups and all manual backups.</p>
+        <button type="button" id="create-backup-btn" class="backup-primary">Create backup</button>
+        <p id="backup-status" role="status"></p>
+        <p id="backup-warning" hidden></p>
+        <ul id="backup-list" aria-label="Local backups"></ul>
+    </dialog>
+
+    <dialog id="restore-dialog" class="backup-dialog" aria-labelledby="restore-title"
+            aria-describedby="restore-details restore-warning restore-description">
+        <h1 id="restore-title">Restore backup?</h1>
+        <p id="restore-details"></p>
+        <p id="restore-warning"></p>
+        <p id="restore-description">The app will save your current data before replacing the local chat map, favorites and tags. Google Drive will stay unchanged.</p>
+        <form method="dialog">
+            <button autofocus>Cancel</button>
+            <button type="button" id="confirm-restore-btn" class="backup-primary">Restore backup</button>
+        </form>
+    </dialog>
+
     <div id="tag-manager-modal" class="hidden">
         <div class="modal-content">
             <button class="close-modal-btn" aria-label="Close window">&times;</button>
@@ -62,8 +86,9 @@
         <div id="refresh-container">
             <button id="refresh-data-btn">🔄 Refresh Data from Drive</button>
             <span id="refresh-spinner" class="hidden">⏳</span>
+            <button id="backups-btn" type="button" aria-haspopup="dialog">Backups</button>
         </div>
-        <div id="notification-bar" class="hidden"></div>
+        <div id="notification-bar" class="hidden" role="status"></div>
         <div>
             <label for="filter-search" class="visually-hidden">Search by name</label>
             <input type="text" id="filter-search" placeholder="Search by name...">

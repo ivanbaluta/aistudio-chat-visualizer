@@ -11,9 +11,9 @@ function mockServer(t) {
         'chat_data.json': { chats: [] }
     };
     const writes = [];
-    t.mock.method(globalThis, 'fetch', async (url, { method = 'GET', body, signal } = {}) => {
+    t.mock.method(globalThis, 'fetch', async (url, { method = 'GET', body, signal, headers } = {}) => {
         if (method !== 'GET') writes.push([method, url, body && JSON.parse(body)]);
-        const result = typeof data[url] === 'function' ? await data[url](signal) : data[url];
+        const result = typeof data[url] === 'function' ? await data[url](signal, method, headers) : data[url];
         return result instanceof Response ? result : Response.json(result);
     });
     return { data, writes };
@@ -91,6 +91,43 @@ test('deleting a global tag updates its assignments in the same request', async 
     assert.deepEqual(state.allTags, []);
 });
 
+test('a restore between reads cannot mix versions, even with a missing map', async t => {
+    const { data } = mockServer(t);
+    await api.loadInitialData();
+    const headers = { 'X-Restore-Version': 'first' };
+    data['/api/favorites'] = () => Response.json(['C'], { headers });
+    data['/api/tag-data'] = () => Response.json({ tags: {}, allTags: [] }, { headers });
+    data['chat_data.json'] = new Response(null, { status: 404 });
+    await assert.rejects(api.loadInitialData(), /restored during loading/);
+    assert.equal(state.dataReady, false);
+    assert.deepEqual(state.favoriteIds, new Set(['A']));
+    assert.deepEqual(state.tagsData, { B: ['work'] });
+    data['chat_data.json'] = new Response(null, { status: 404, headers });
+    await api.loadInitialData();
+    assert.deepEqual(state.favoriteIds, new Set(['C']));
+});
+
+test('edits send the loaded version and a stale restore conflict stops further edits', async t => {
+    const { data, writes } = mockServer(t);
+    const headers = { 'X-Restore-Version': 'first' };
+    for (const url of Object.keys(data)) data[url] = Response.json(data[url], { headers });
+    await api.loadInitialData();
+    data['/api/tags'] = (_, method, sent) => {
+        assert.equal(sent['X-Restore-Version'], 'first');
+        return Response.json({ message: 'Missing tag' }, { status: 409 });
+    };
+    await assert.rejects(api.setChatTag('B', 'work', false), /Missing tag/);
+    assert.equal(state.dataReady, true);
+    data['/api/all-tags'] = (_, method, sent) => {
+        assert.equal(sent['X-Restore-Version'], 'first');
+        return Response.json({ code: 'stale_restore', message: 'Reload the page' }, { status: 409 });
+    };
+    await assert.rejects(api.setGlobalTag('work', false), /Reload/);
+    assert.equal(state.dataReady, false);
+    await assert.rejects(api.setFavorite('A', false), /Reload/);
+    assert.equal(writes.length, 2);
+});
+
 function setTimeZone(t, zone) {
     const original = process.env.TZ;
     const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -109,7 +146,10 @@ function element() {
             remove(name) { this[name] = false; },
             toggle(name, enabled) { this[name] = enabled; }
         },
+        append(...children) { this.lastChild = children.at(-1); },
         appendChild(child) { this.lastChild = child; },
+        showModal() { this.open = true; },
+        close() { this.open = false; },
         querySelector() { return null; },
         replaceChildren() { this.lastChild = null; },
         addEventListener(type, callback) { this[type] = callback; }
@@ -117,6 +157,10 @@ function element() {
 }
 
 const documentStub = { ...element(), getElementById: element, querySelector: element, createElement: element };
+
+class TestBroadcastChannel {
+    postMessage() {}
+}
 
 async function mockClient(t) {
     globalThis.document = documentStub;
@@ -126,7 +170,7 @@ async function mockClient(t) {
         setItem: (key, value) => saved.set(key, value),
         removeItem: key => saved.delete(key)
     };
-    globalThis.window = { vis: {
+    globalThis.window = { BroadcastChannel: TestBroadcastChannel, vis: {
         DataSet: vis.DataSet,
         Network: class {
             on(type, callback) { this[type] = callback; }
@@ -384,6 +428,158 @@ test('reloading does not reopen a manually closed chat', async t => {
     assert.equal(DOM.descriptionPanel.classList.hidden, true);
 });
 
+const backup = {
+    id: 'sample', createdAt: '2026-08-24T12:30:00Z', reason: 'manual', chats: 2, favorites: 1, tags: 3
+};
+
+test('manual creation refreshes the list and blocks concurrent writes', async t => {
+    const { data, writes } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    const result = { backups: [], folderKnown: true, invalidCount: 0 };
+    let finish;
+    data['/api/backups'] = (_, method) => {
+        if (method === 'GET') return result;
+        return new Promise(resolve => { finish = resolve; });
+    };
+    await initialize();
+    await DOM.backupsBtn.click();
+    assert.equal(DOM.backupsDialog.open, true);
+    assert.match(DOM.backupStatus.textContent, /No backups/);
+
+    const saving = DOM.createBackupBtn.click();
+    assert.equal(DOM.createBackupBtn.disabled, true);
+    assert.equal(DOM.refreshDataBtn.disabled, true);
+    assert.equal(DOM.backupList.inert, true);
+    await DOM.createBackupBtn.click();
+    await DOM.refreshDataBtn.click();
+    result.backups.push(backup);
+    finish({ backup });
+    await saving;
+    assert.deepEqual(writes, [['POST', '/api/backups', {}]]);
+    assert.equal(DOM.createBackupBtn.disabled, false);
+    assert.equal(DOM.backupList.inert, false);
+    assert.match(DOM.backupStatus.textContent, /Backup created/);
+    assert.match(DOM.backupList.lastChild.lastChild.ariaLabel, /Manual/);
+    DOM.backupsDialog.close();
+});
+
+test('a missing map allows browsing backups before the first sync but not creating one', async t => {
+    const { data, writes } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    data['chat_data.json'] = new Response(null, { status: 404 });
+    data['/api/backups'] = { backups: [], invalidCount: 0, folderKnown: false };
+    await initialize();
+    await DOM.backupsBtn.click();
+    assert.equal(DOM.createBackupBtn.disabled, true);
+    assert.match(DOM.backupWarning.textContent, /readable chat map/);
+    await DOM.createBackupBtn.click();
+    assert.deepEqual(writes, []);
+    DOM.backupsDialog.close();
+});
+
+test('a failed initial load still allows a confirmed local restore without syncing Drive', async t => {
+    const { data, writes } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    t.mock.method(console, 'error', () => {});
+    data['chat_data.json'] = new Response('{');
+    data['/api/backups'] = { backups: [backup], invalidCount: 1, folderKnown: false };
+    await initialize();
+    assert.match(DOM.notificationBar.textContent, /open Backups/);
+    assert.equal(DOM.backupsBtn.disabled, false);
+    await DOM.backupsBtn.click();
+    assert.equal(DOM.createBackupBtn.disabled, true);
+    assert.equal(DOM.backupWarning.hidden, false);
+    const restore = DOM.backupList.lastChild.lastChild;
+    restore.click();
+    assert.equal(DOM.restoreDialog.open, true);
+    assert.match(DOM.restoreWarning.textContent, /Drive folder/);
+    assert.match(DOM.restoreDetails.textContent, /Chats: 2 · Favorites: 1 · Tags: 3/);
+    DOM.restoreDialog.close();
+    assert.deepEqual(writes, []);
+
+    data['/api/backups/restore'] = () => {
+        data['chat_data.json'] = { chats: [{ fileId: 'A', fileName: 'Restored' }] };
+        data['/api/favorites'] = ['B'];
+        data['/api/tag-data'] = { tags: { A: ['new'] }, allTags: ['new'] };
+        return { status: 'success' };
+    };
+    restore.click();
+    await DOM.confirmRestoreBtn.onclick();
+    assert.deepEqual(writes, [['POST', '/api/backups/restore', { id: 'sample', confirmed: true, folderKnown: false }]]);
+    assert.equal(DOM.backupsDialog.open, false);
+    assert.equal(DOM.restoreDialog.open, false);
+    assert.equal(DOM.manageTagsBtn.disabled, false);
+    assert.equal(state.nodesDataSet.get('A').label, 'Restored');
+    assert.deepEqual(state.favoriteIds, new Set(['B']));
+    assert.deepEqual(state.tagsData, { A: ['new'] });
+});
+
+test('a lost restore response blocks further edits until the current state is loaded', async t => {
+    const { data, writes } = mockServer(t);
+    await api.loadInitialData();
+    data['/api/backups/restore'] = () => { throw new TypeError('Network error'); };
+    await assert.rejects(api.restoreBackup(backup.id), /Reload the page/);
+    await assert.rejects(api.setFavorite('A', false), /Reload the page/);
+    assert.equal(writes.length, 1);
+    await api.loadInitialData();
+    assert.equal(state.dataReady, true);
+});
+
+test('an uncertain restore notifies other tabs and blocks local edits', async t => {
+    const { data } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    const notify = t.mock.method(TestBroadcastChannel.prototype, 'postMessage');
+    data['/api/backups'] = { backups: [backup], invalidCount: 0, folderKnown: true };
+    for (const reply of [
+        () => { throw new TypeError('Network error'); },
+        Response.json({ message: 'Disk error' }, { status: 500 }),
+        new Response('{'),
+        { status: 'unknown' }
+    ]) {
+        await initialize();
+        data['/api/backups/restore'] = reply;
+        await DOM.backupsBtn.click();
+        DOM.backupList.lastChild.lastChild.click();
+        await DOM.confirmRestoreBtn.onclick();
+        assert.equal(DOM.manageTagsBtn.disabled, true);
+        assert.match(DOM.backupStatus.textContent, /Reload the page/);
+        assert.equal(DOM.createBackupBtn.disabled, true);
+        assert.equal(notify.mock.callCount(), 1);
+        notify.mock.resetCalls();
+        DOM.backupsDialog.close();
+    }
+});
+
+test('restore distinguishes a rejected request from failure to reload after success', async t => {
+    const { data, writes } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    const notify = t.mock.method(TestBroadcastChannel.prototype, 'postMessage');
+    data['/api/backups'] = { backups: [backup], invalidCount: 0, folderKnown: true };
+    data['/api/backups/restore'] = Response.json({ message: 'Sync in progress' }, { status: 409 });
+    await initialize();
+    await DOM.backupsBtn.click();
+    const restore = DOM.backupList.lastChild.lastChild;
+    restore.click();
+    assert.equal(DOM.restoreWarning.textContent, '');
+    await DOM.confirmRestoreBtn.onclick();
+    assert.equal(DOM.backupStatus.textContent, 'Sync in progress');
+    assert.equal(writes[0][2].folderKnown, true);
+    assert.equal(notify.mock.callCount(), 0);
+    assert.equal(DOM.backupsDialog.open, true);
+    assert.equal(DOM.backupList.inert, false);
+    assert.equal(DOM.createBackupBtn.disabled, false);
+
+    data['/api/backups/restore'] = { status: 'success' };
+    data['/api/favorites'] = Response.json({ message: 'Disk error' }, { status: 500 });
+    restore.click();
+    await DOM.confirmRestoreBtn.onclick();
+    assert.match(DOM.backupStatus.textContent, /Backup restored.*Reload/);
+    assert.equal(notify.mock.callCount(), 1);
+    assert.equal(DOM.manageTagsBtn.disabled, true);
+    assert.equal(DOM.backupsBtn.disabled, false);
+    DOM.backupsDialog.close();
+});
+
 async function mockRefresh(t) {
     const { data } = mockServer(t);
     const { DOM, initialize } = await mockClient(t);
@@ -486,6 +682,37 @@ test('a rejected map keeps the old graph read-only until the next successful ref
     assert.equal(DOM.manageTagsBtn.disabled, false);
 });
 
+test('only a stale restore closes Manage Tags and keeps the reload warning visible', async t => {
+    const { data } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    await initialize();
+    DOM.manageTagsBtn.click();
+    setTimeout.mock.resetCalls();
+    data['/api/all-tags'] = Response.json({ message: 'Save failed' }, { status: 409 });
+    await DOM.allTagsList.lastChild.lastChild.onclick();
+    assert.equal(DOM.tagManagerModal.classList.hidden, false);
+    assert.equal(DOM.allTagsList.inert, false);
+    assert.equal(DOM.notificationBar.textContent, 'Save failed');
+    const [hide, delay] = setTimeout.mock.calls[0].arguments;
+    assert.ok(delay > 0);
+    hide();
+    assert.equal(DOM.notificationBar.className, 'hidden');
+
+    setTimeout.mock.resetCalls();
+    data['/api/all-tags'] = Response.json({
+        code: 'stale_restore', message: 'A backup was restored. Reload the page before editing.'
+    }, { status: 409 });
+    await DOM.allTagsList.lastChild.lastChild.onclick();
+    assert.equal(DOM.tagManagerModal.classList.hidden, true);
+    assert.equal(DOM.notificationBar.className, 'error');
+    assert.match(DOM.notificationBar.textContent, /Reload the page/);
+    assert.equal(setTimeout.mock.callCount(), 0);
+    assert.equal(DOM.manageTagsBtn.disabled, true);
+    assert.equal(DOM.allTagsList.inert, true);
+    assert.deepEqual(state.allTags, ['work']);
+    assert.deepEqual(state.tagsData, { B: ['work'] });
+});
+
 test('a failed tag assignment cannot remove a tag from a newly opened chat', async t => {
     const { data, writes } = mockServer(t);
     data['/api/tags'] = Response.json({ message: 'Save failed' }, { status: 500 });
@@ -526,3 +753,36 @@ for (const [zone, midnight, nextMidnight] of [
         assert.deepEqual(applyFilters({ endDate: date }), chats.slice(0, 3));
     });
 }
+
+test('backup labels disambiguate matching snapshots and expose folder IDs only during recovery', async t => {
+    const { DOM } = await mockClient(t);
+    const { renderBackups } = await import('../static/js/ui.js');
+    const details = [];
+    const buttons = [];
+    t.mock.method(document, 'createElement', tag => {
+        const node = element();
+        if (tag === 'small') details.push(node);
+        if (tag === 'button') buttons.push(node);
+        return node;
+    });
+    const copies = ['1', '2'].map(prefix => ({
+        ...backup, id: `20260824T123000000000Z-manual-${prefix.repeat(8)}deadbeef`, folderId: `folder-${prefix.repeat(36)}`
+    }));
+    renderBackups({ backups: copies, folderKnown: false });
+    for (const [index, copy] of copies.entries()) {
+        const label = `#${copy.id.slice(-12)}`;
+        assert.ok(buttons[index].ariaLabel.includes(label));
+        assert.ok(details[index].textContent.includes(label));
+        assert.ok(details[index].textContent.includes(copy.folderId));
+        buttons[index].click();
+        assert.ok(DOM.restoreDetails.textContent.includes(details[index].textContent));
+        DOM.restoreDialog.close();
+    }
+
+    renderBackups({ backups: [copies[0]], folderKnown: true });
+    assert.match(buttons.at(-1).ariaLabel, /#deadbeef/);
+    assert.ok(!details.at(-1).textContent.includes(copies[0].folderId));
+    buttons.at(-1).click();
+    assert.ok(!DOM.restoreDetails.textContent.includes(copies[0].folderId));
+    DOM.restoreDialog.close();
+});
