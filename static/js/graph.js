@@ -56,38 +56,46 @@ export function createNetworkGraph(onGraphClick) {
 /**
  * Updates graph nodes and edges to match the filtered dataset.
  * @param {Array<object>} dataToRender
+ * @returns {string|undefined} The first visible root, or a fallback for a cycle.
  */
 export function renderGraph(dataToRender) {
+    const { nodesDataSet: nodes, edgesDataSet: edges } = state;
     const activeNodeIds = new Set(dataToRender.map(c => c.fileId));
-    const newNodes = [];
+    const activeEdgeIds = new Set();
+    const changedNodes = [];
     const newEdges = [];
+    let rootId;
 
-    dataToRender.forEach(chat => {
-        const nodeObject = {
-            id: chat.fileId,
-            label: chat.fileName.replace('.txt', ''),
-            color: state.favoriteIds.has(chat.fileId) ? '#FFD700' : '#97C2FC'
-        };
-        if (chat.description) nodeObject.title = chat.description;
-        newNodes.push(nodeObject);
-
-        if (chat.parent) {
-            const parentId = chat.parent.id.replace('prompts/', '');
-            if (activeNodeIds.has(parentId)) {
-                newEdges.push({
-                    id: `${parentId}->${chat.fileId}`,
-                    from: parentId,
-                    to: chat.fileId,
-                    arrows: "to"
-                });
-            }
+    for (const chat of dataToRender) {
+        const id = chat.fileId;
+        const label = chat.fileName.replace('.txt', '');
+        const color = state.favoriteIds.has(id) ? '#FFD700' : '#97C2FC';
+        // DataSet.update merges fields, so explicitly clear a removed tooltip.
+        const title = chat.description || undefined;
+        const current = nodes.get(id);
+        if (!current || current.label !== label || current.color !== color || current.title !== title) {
+            changedNodes.push({ id, label, color, title });
         }
-    });
 
-    state.nodesDataSet.clear();
-    state.edgesDataSet.clear();
-    state.nodesDataSet.add(newNodes);
-    state.edgesDataSet.add(newEdges);
+        const parentId = chat.parent?.id.replace('prompts/', '');
+        if (!activeNodeIds.has(parentId)) {
+            rootId ??= id;
+            continue;
+        }
+        const edgeId = `${parentId}->${id}`;
+        activeEdgeIds.add(edgeId);
+        if (!edges.get(edgeId)) newEdges.push({ id: edgeId, from: parentId, to: id, arrows: 'to' });
+    }
+
+    edges.remove(edges.getIds().filter(id => !activeEdgeIds.has(id)));
+    const removedIds = nodes.remove(nodes.getIds().filter(id => !activeNodeIds.has(id)));
+    // An open vis-network tooltip keeps its own copy of the previous description.
+    if (state.isFirstDraw || removedIds.length) {
+        DOM.networkContainer.querySelector('.vis-tooltip')?.replaceChildren();
+    }
+    nodes.update(changedNodes);
+    edges.add(newEdges);
+    return rootId ?? dataToRender[0]?.fileId;
 }
 
 /**
@@ -102,25 +110,21 @@ export function updateChatCounter(visibleCount, totalCount) {
 /**
  * Manages initial camera positioning and refocusing on filtered subsets.
  * @param {boolean} shouldRefocus
- * @param {Array<object>} finalData
+ * @param {string|undefined} focusNodeId
  */
-export function handleFocus(shouldRefocus, finalData) {
-    if (state.isFirstDraw && state.focusNodeId) {
+export function handleFocus(shouldRefocus, focusNodeId) {
+    if (!focusNodeId) return;
+    if (state.isFirstDraw) {
         setTimeout(() => {
-            if (state.nodesDataSet.get(state.focusNodeId)) {
-                state.network.focus(state.focusNodeId, { scale: 1.0, animation: false });
+            if (state.nodesDataSet.get(focusNodeId)) {
+                state.network.focus(focusNodeId, { scale: 1.0, animation: false });
             }
         }, 0);
         state.isFirstDraw = false;
-    } else if (shouldRefocus && !state.isFirstDraw && finalData.length > 0) {
-        const newFocusTarget = finalData.find(chat =>
-            !chat.parent || !new Set(finalData.map(c => c.fileId)).has(chat.parent.id.replace('prompts/', ''))
-        );
-        if (newFocusTarget) {
-            state.network.focus(newFocusTarget.fileId, {
-                scale: 1.0,
-                animation: { duration: 800, easingFunction: 'easeInOutQuad' }
-            });
-        }
+    } else if (shouldRefocus) {
+        state.network.focus(focusNodeId, {
+            scale: 1.0,
+            animation: { duration: 800, easingFunction: 'easeInOutQuad' }
+        });
     }
 }

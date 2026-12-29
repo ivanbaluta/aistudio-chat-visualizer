@@ -41,7 +41,10 @@ jobs:
 
       - name: Check JavaScript syntax
         run: |
-          node --check static/script.js static/js/*.js
+          for file in static/script.js static/js/*.js; do
+            echo "Checking $file"
+            node --input-type=module --check < "$file"
+          done
 
       - name: Run unit and endpoint tests
         run: |

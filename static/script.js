@@ -37,9 +37,9 @@ export function updateGraph(shouldRefocus = false) {
     const filteredChats = filters.applyFilters(activeFilters);
     const finalData = filters.preserveBranchIntegrity(filteredChats);
 
-    graph.renderGraph(finalData);
+    const focusNodeId = graph.renderGraph(finalData);
     graph.updateChatCounter(finalData.length, state.fullChatData.length);
-    graph.handleFocus(shouldRefocus, finalData);
+    graph.handleFocus(shouldRefocus, focusNodeId);
 }
 
 /**
@@ -55,7 +55,6 @@ export function onFilterChange() {
  * Loads all data and renders the initial visualization.
  */
 export async function loadAndRender() {
-    state.isFirstDraw = true;
     DOM.loadingLabel.style.display = 'block';
     DOM.networkContainer.style.display = 'none';
 
@@ -65,25 +64,28 @@ export async function loadAndRender() {
         DOM.loadingLabel.innerText = 'Could not load data. Reload the page to retry.';
         throw error;
     }
+    clearTimeout(state.debounceTimer);
+    state.isFirstDraw = true;
     showChatDetails(state.currentOpenChatId);
+    filters.loadFiltersFromLocalStorage();
     ui.populateTagFilter(onFilterChange);
     ui.populateTagAddSelect();
-    filters.loadFiltersFromLocalStorage(() => ui.populateTagFilter(onFilterChange));
 
     if (state.fullChatData.length === 0) {
+        if (state.network) graph.renderGraph([]);
         DOM.loadingLabel.innerText = "No chat data found. Click '🔄 Refresh Data from Drive' to sync your chats.";
         DOM.loadingLabel.style.display = 'block';
-        DOM.chatCounter.innerText = "Showing: 0 of 0";
+        graph.updateChatCounter(0, 0);
         return;
     }
 
     if (!state.network) {
         graph.createNetworkGraph(params => showChatDetails(params.nodes?.[0]));
     }
-    onFilterChange();
-
     DOM.loadingLabel.style.display = 'none';
     DOM.networkContainer.style.display = 'block';
+    filters.saveFiltersToLocalStorage();
+    updateGraph();
 }
 
 /**

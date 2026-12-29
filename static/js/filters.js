@@ -11,7 +11,7 @@ import { DOM } from './dom.js';
  */
 export function getActiveFilters() {
     return {
-        searchText: DOM.searchInput.value.toLowerCase(),
+        searchText: DOM.searchInput.value,
         selectedTags: state.selectedTags,
         tagMatchMode: state.tagMatchMode,
         showFavorites: DOM.favoritesFilterCheckbox.checked,
@@ -33,23 +33,22 @@ function localMidnight(date, dayOffset = 0) {
  * @returns {Array<object>}
  */
 export function applyFilters(filters) {
-    const hasTagFilter = Boolean(filters.selectedTags?.size);
+    const searchText = filters.searchText?.toLowerCase();
+    const selectedTags = Array.from(filters.selectedTags ?? []);
     const isAndMode = filters.tagMatchMode === 'AND';
     const start = filters.startDate && localMidnight(filters.startDate);
     const endExclusive = filters.endDate && localMidnight(filters.endDate, 1);
 
     return state.fullChatData.filter(chat => {
         let tagMatch = true;
-        if (hasTagFilter) {
+        if (selectedTags.length) {
             const chatTags = state.tagsData[chat.fileId] ?? [];
-            if (isAndMode) {
-                tagMatch = Array.from(filters.selectedTags).every(t => chatTags.includes(t));
-            } else {
-                tagMatch = Array.from(filters.selectedTags).some(t => chatTags.includes(t));
-            }
+            tagMatch = isAndMode
+                ? selectedTags.every(tag => chatTags.includes(tag))
+                : selectedTags.some(tag => chatTags.includes(tag));
         }
 
-        const searchMatch = !filters.searchText || chat.fileName.toLowerCase().includes(filters.searchText);
+        const searchMatch = !searchText || chat.fileName.toLowerCase().includes(searchText);
         const favoriteMatch = !filters.showFavorites || state.favoriteIds.has(chat.fileId);
         const branchMatch = !filters.showHasBranches || (chat.parent !== null || (chat.children?.length ?? 0) > 0);
         let dateMatch = true;
@@ -86,15 +85,8 @@ export function preserveBranchIntegrity(filteredChats) {
  */
 export function saveFiltersToLocalStorage() {
     try {
-        const filters = {
-            searchText: DOM.searchInput.value,
-            selectedTags: Array.from(state.selectedTags),
-            tagMatchMode: state.tagMatchMode,
-            showFavorites: DOM.favoritesFilterCheckbox.checked,
-            showHasBranches: DOM.branchesFilterCheckbox.checked,
-            startDate: DOM.startDateInput.value,
-            endDate: DOM.endDateInput.value
-        };
+        const filters = getActiveFilters();
+        filters.selectedTags = Array.from(filters.selectedTags);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(filters));
     } catch (e) {
         console.warn('Could not save filters to localStorage:', e);
@@ -103,9 +95,8 @@ export function saveFiltersToLocalStorage() {
 
 /**
  * Restores filter control states from localStorage.
- * @param {Function} [onPopulateTagFilter] - Callback to refresh tag chips UI.
  */
-export function loadFiltersFromLocalStorage(onPopulateTagFilter) {
+export function loadFiltersFromLocalStorage() {
     try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (!raw) return;
@@ -113,22 +104,11 @@ export function loadFiltersFromLocalStorage(onPopulateTagFilter) {
         if (typeof filters?.searchText === 'string') DOM.searchInput.value = filters.searchText;
 
         state.selectedTags.clear();
-        if (Array.isArray(filters?.selectedTags)) {
-            filters.selectedTags.forEach(t => {
-                if (typeof t === 'string' && t) state.selectedTags.add(t);
-            });
-        } else if (typeof filters?.tag === 'string' && filters.tag) {
-            state.selectedTags.add(filters.tag);
+        const tags = Array.isArray(filters?.selectedTags) ? filters.selectedTags : [filters?.tag];
+        for (const tag of tags) {
+            if (state.allTags.includes(tag)) state.selectedTags.add(tag);
         }
-
-        state.tagMatchMode = (filters?.tagMatchMode === 'AND' || filters?.tagMatchMode === 'OR')
-            ? filters.tagMatchMode
-            : 'OR';
-        if (DOM.tagModeOrBtn && DOM.tagModeAndBtn) {
-            DOM.tagModeOrBtn.classList.toggle('active', state.tagMatchMode === 'OR');
-            DOM.tagModeAndBtn.classList.toggle('active', state.tagMatchMode === 'AND');
-        }
-        if (onPopulateTagFilter) onPopulateTagFilter();
+        setTagMatchMode(filters?.tagMatchMode === 'AND' ? 'AND' : 'OR');
 
         if (typeof filters?.showFavorites === 'boolean') DOM.favoritesFilterCheckbox.checked = filters.showFavorites;
         if (typeof filters?.showHasBranches === 'boolean') DOM.branchesFilterCheckbox.checked = filters.showHasBranches;
@@ -161,11 +141,7 @@ export function setTagMatchMode(mode, onFilterChange) {
 export function clearFilters(onResetComplete) {
     DOM.searchInput.value = '';
     state.selectedTags.clear();
-    state.tagMatchMode = 'OR';
-    if (DOM.tagModeOrBtn && DOM.tagModeAndBtn) {
-        DOM.tagModeOrBtn.classList.add('active');
-        DOM.tagModeAndBtn.classList.remove('active');
-    }
+    setTagMatchMode('OR');
 
     DOM.favoritesFilterCheckbox.checked = false;
     DOM.branchesFilterCheckbox.checked = false;

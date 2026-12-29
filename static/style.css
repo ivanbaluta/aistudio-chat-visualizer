@@ -32,6 +32,10 @@ body, html {
     border: 1px solid #e0e0e0;
 }
 
+#mynetwork .vis-tooltip:empty {
+    display: none;
+}
+
 #loading {
     position: absolute;
     top: 50%;

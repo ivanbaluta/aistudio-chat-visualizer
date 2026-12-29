@@ -54,12 +54,10 @@ export async function loadInitialData() {
         chat.children = Array.isArray(chat.children) ? chat.children.filter(validLink) : [];
     }
     chats.sort((a, b) => new Date(b.modifiedDate || 0) - new Date(a.modifiedDate || 0));
-    const rootNode = chats.find(chat => chat.parent === null);
 
     applyTagData(tagData);
     state.favoriteIds = new Set(favorites);
     state.fullChatData = chats;
-    state.focusNodeId = rootNode?.fileId ?? (chats[0]?.fileId ?? null);
     state.dataReady = true;
 }
 

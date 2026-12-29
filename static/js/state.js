@@ -13,7 +13,6 @@ export const state = {
     network: null,
     nodesDataSet: null,
     edgesDataSet: null,
-    focusNodeId: null,
     isFirstDraw: true,
     debounceTimer: null,
     currentOpenChatId: null
