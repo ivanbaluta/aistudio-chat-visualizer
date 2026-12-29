@@ -48,7 +48,7 @@ If saving fails, the app tries to restore the files it already replaced. If reco
 
 After a crash, retry from the same platform first. An empty lock file may belong to a process that is still starting. If it stays empty or a stale lock prevents switching between Windows and Docker, stop all servers, containers and sync processes using this directory before removing the affected `.chat-sync.active` or `.chat-state.active` file.
 
-The first sync after upgrading re-downloads chats with an unknown parent source or potentially incomplete lists of child branches. Later syncs recheck inferred parents against the current branches without downloading unchanged chats again. If the open chat changes, its details update after sync. If it disappears, the panel closes.
+When upgrading an older cache, the first sync re-downloads chats with an unknown parent source, potentially incomplete lists of child branches, or names ending in `.txt`, `.json`, or `.lock`. Later syncs recheck inferred parents against the current branches without downloading unchanged chats again. If the open chat changes, its details update after sync. If it disappears, the panel closes.
 
 Favorites stay in `favorites.json`. The first change to tags or their assignments saves both in `tag_data.json`, including when sync removes assignments for deleted chats. The original `tags.json` and `all_tags.json` stay untouched. Once `tag_data.json` exists, back it up along with `favorites.json` and `chat_data.json`.
 

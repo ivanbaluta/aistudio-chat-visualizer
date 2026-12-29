@@ -173,6 +173,28 @@ class TestChatSync(unittest.TestCase):
                     self.assert_sync_preserves_files({"files": [{**file, key: value}]})
                     self.drive.files().get_media.assert_not_called()
 
+    def test_file_extensions_only_trigger_downloads_during_cache_migration(self):
+        files = [dict(self.cached, id=cid, name=name) for cid, name in (
+            ("a", "Plan.txt"), ("b", "Notes.JSON"), ("c", "Draft.Lock"), ("d", "Other")
+        )]
+        chats = [dict(fileId=f["id"], fileName=f["name"], modifiedDate=f["modifiedTime"]) for f in files]
+        self.output.write_text(json.dumps({"folderId": "folder", "chats": chats}), encoding="utf-8")
+        download = self.drive.files().get_media
+        download.return_value = b'{"chunkedPrompt":{"chunks":[]}}'
+
+        self.sync({"files": files})
+        self.assertCountEqual([call.kwargs["fileId"] for call in download.call_args_list], ["a", "b", "c"])
+        migrated = self.output.read_bytes()
+
+        download.reset_mock()
+        self.sync({"files": files})
+        download.assert_not_called()
+        self.assertEqual(self.output.read_bytes(), migrated)
+
+        files[0]["modifiedTime"] = "2025-01-02"
+        self.sync({"files": files})
+        download.assert_called_once_with(fileId="a")
+
     def test_legacy_and_invalid_links_are_refetched_once_and_preserve_explicit_parents(self):
         data = json.loads(self.output.read_bytes())
         data["chats"][1].update(parent={"id": "prompts/stale"})

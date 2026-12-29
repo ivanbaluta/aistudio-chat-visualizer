@@ -162,13 +162,15 @@ def load_existing_cache(snapshot: bytes | None) -> tuple[str | None, dict[str, d
     if (not isinstance(data, dict) or not isinstance(data.get("folderId"), str)
             or not data["folderId"].strip() or not isinstance(data.get("chats"), list)):
         raise RuntimeError("The previous chat map is invalid. Restore it before syncing.")
+    legacy_cache = data.get("cacheVersion") != CACHE_VERSION
     cache = {}
     for chat in data["chats"]:
         if not isinstance(chat, dict) or not prompt_id(chat.get("fileId")):
             continue
         file_id = chat["fileId"]
         name = chat.get("fileName", "")
-        if not isinstance(name, str) or name.lower().endswith((".json", ".txt", ".lock")):
+        # Older imports could include non-chat files before Drive listings were filtered by MIME type.
+        if not isinstance(name, str) or (legacy_cache and name.lower().endswith((".json", ".txt", ".lock"))):
             continue
         parent = chat.get("parent")
         # Older maps mixed explicit and inferred parents.
@@ -179,7 +181,7 @@ def load_existing_cache(snapshot: bytes | None) -> tuple[str | None, dict[str, d
             continue
         # Older imports kept only the last non-empty branchChildren list. An inferred
         # parent can be added to a cached root without downloading the chat.
-        if children and data.get("cacheVersion") != CACHE_VERSION and (parent is None or parent["inferred"]):
+        if legacy_cache and children and (parent is None or parent["inferred"]):
             continue
         cache[file_id] = chat
     print(f"--- Loaded {len(cache)} chats from cache. ---")
