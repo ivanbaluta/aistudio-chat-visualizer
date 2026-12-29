@@ -130,10 +130,10 @@ def _summary(identifier, snapshot):
 def _store(root, files, reason):
     _validate(files)
     # The writer lock protects allocation even when clocks repeat or move backwards.
-    existing = _ids(root)
+    existing = _paths(root)
     snapshot = {
         "version": 1, "createdAt": datetime.now(UTC).isoformat(timespec="microseconds"),
-        "sequence": _sequence(existing[0]) + 1 if existing else 1,
+        "sequence": _sequence(existing[0].stem) + 1 if existing else 1,
         "reason": reason, "files": files,
     }
     identifier = _identifier(snapshot)
@@ -142,15 +142,12 @@ def _store(root, files, reason):
     return _summary(identifier, snapshot)
 
 
-def _load(root, identifier):
-    if not isinstance(identifier, str) or len(identifier) > 250 or not _ID.fullmatch(identifier):
-        raise BackupError("Invalid backup ID.")
-    path = root / f"{identifier}.json"
+def _load(path: Path):
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError("Missing backup")
         snapshot = json.loads(path.read_bytes())
-        if not isinstance(snapshot, dict) or snapshot.get("version") != 1 or _identifier(snapshot) != identifier:
+        if not isinstance(snapshot, dict) or snapshot.get("version") != 1 or _identifier(snapshot) != path.stem:
             raise ValueError("Backup changed")
         _validate(snapshot["files"])
         return snapshot
@@ -158,10 +155,10 @@ def _load(root, identifier):
         raise BackupError("Backup missing or damaged. Select another backup.") from error
 
 
-def _ids(root):
+def _paths(root: Path) -> list[Path]:
     try:
-        return sorted((p.stem for p in root.iterdir() if p.suffix == ".json" and _ID.fullmatch(p.stem)),
-                      key=lambda key: (_sequence(key), key), reverse=True)
+        return sorted((p for p in root.iterdir() if p.suffix == ".json" and _ID.fullmatch(p.stem)),
+                      key=lambda p: (_sequence(p.stem), p.stem), reverse=True)
     except FileNotFoundError:
         return []
 
@@ -171,10 +168,10 @@ def list_backups(directory: Path):
     folder_known = current_folder(directory) is not None
     items = []
     invalid = 0
-    for identifier in _ids(root):
+    for path in _paths(root):
         try:
-            snapshot = _load(root, identifier)
-            item = _summary(identifier, snapshot)
+            snapshot = _load(path)
+            item = _summary(path.stem, snapshot)
             if not folder_known:
                 item["folderId"] = snapshot["files"]["chat_data.json"]["folderId"]
             items.append(item)
@@ -208,11 +205,11 @@ def _preserve_originals(directory, root):
 
 def _rotate(root, protected):
     try:
-        automatic = [key for key in _ids(root) if "-manual-" not in key]
+        automatic = [path for path in _paths(root) if "-manual-" not in path.stem]
         # Reserve slots for the selected backup and the one that can undo this change.
-        automatic.sort(key=lambda key: key not in protected)
-        for key in automatic[AUTO_LIMIT:]:
-            storage.cleanup(root / f"{key}.json")
+        automatic.sort(key=lambda path: path.stem not in protected)
+        for path in automatic[AUTO_LIMIT:]:
+            storage.cleanup(path)
     except OSError:
         logging.getLogger(__name__).warning("Could not prune old backups", exc_info=True)
 
@@ -249,12 +246,18 @@ def save_changes(directory: Path, updates: dict[Path, object], reason: str, *, k
 
 def restore(directory: Path, identifier, *, require_folder_match=False):
     """Take the sync lock first, matching the CLI and background sync lock order."""
+    if not isinstance(identifier, str) or len(identifier) > 250 or not _ID.fullmatch(identifier):
+        raise BackupError("Invalid backup ID.")
     with storage.sync_lock(directory), storage.locked(directory):
-        files = _load(_root(directory), identifier)["files"]
+        # The requested ID only selects a path returned by the directory listing.
+        path = next((p for p in _paths(_root(directory)) if p.stem == identifier), None)
+        if path is None:
+            raise BackupError("Backup not found. Select another backup.")
+        files = _load(path)["files"]
         folder = current_folder(directory)
         if require_folder_match and not folder:
             raise BackupError("The current Drive folder is no longer known. Reopen Backups to check the folder ID.", 409)
         if folder and folder != files["chat_data.json"]["folderId"]:
             raise BackupError("This backup belongs to a different Google Drive folder.", 409)
         updates = {directory / name: files[name] for name in _FILES}
-        save_changes(directory, updates, "restore", keep=identifier)
+        save_changes(directory, updates, "restore", keep=path.stem)

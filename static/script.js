@@ -2,7 +2,6 @@
  * @file Main client-side entry point for the "AI Studio Chat Visualizer" application.
  * @description Coordinates data loading, UI interactions, and graph rendering via native ES modules.
  * @author ivanbaluta
- * @version 2.1.0
  */
 
 import { state, DEBOUNCE_DELAY } from './js/state.js';

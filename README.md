@@ -18,7 +18,7 @@ This tool reads your chat history from the "Google AI Studio" folder on your Goo
 *   **Link integrity:** Automatically restores connections between parent and child branches, even if there are inconsistencies in the AI Studio data.
 *   **Powerful filtering:**
     *   Real-time search by name.
-    *   Filter by tags from a dropdown list.
+    *   Select one or more tags. Choose **Any** to match at least one selected tag or **All** to require every selected tag.
     *   Display only favorite chats.
     *   Display only chats that have branches.
     *   Filter by last modification date. Both dates are inclusive and use the same local time zone as the details panel.

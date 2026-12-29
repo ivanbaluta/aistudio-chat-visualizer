@@ -367,6 +367,19 @@ class TestBackups(unittest.TestCase):
         self.assertIn(response.status_code, (400, 404, 409, 422))
         self.assert_original()
 
+    def test_restore_only_uses_files_listed_in_the_backup_directory(self):
+        item = self.create()
+        self.favorites.write_bytes(b"[]")
+        body = {"id": item["id"], "confirmed": True}
+        # Keep the file on disk so opening a path built from the request would succeed.
+        with patch.object(Path, "iterdir", return_value=iter(())):
+            response = self.client.post("/api/backups/restore", json=body)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.favorites.read_bytes(), b"[]")
+        self.assertEqual(self.listing()["backups"], [item])
+        self.restore(item)
+        self.assert_original()
+
     def test_changed_snapshot_with_valid_json_is_rejected(self):
         item = self.create()
         path, = (self.root / "backups").glob("*.json")
