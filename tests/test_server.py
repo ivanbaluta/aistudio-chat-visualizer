@@ -42,6 +42,15 @@ class TestServerEndpoints(unittest.TestCase):
     def test_get_favorites(self):
         self.assertEqual(self.client.get("/api/favorites").get_json(), ["a"])
 
+    def test_empty_state_marker_returns_recovery_instructions(self):
+        marker = self.root / ".chat-state.active"
+        marker.touch()
+        response = self.client.get("/api/favorites")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn(marker.name, response.get_json()["message"])
+        self.assertIn("stop all", response.get_json()["message"].lower())
+        self.assertEqual(marker.read_bytes(), b"")
+
     def test_missing_files_start_empty(self):
         for path in (self.favorites, self.assignments, self.catalog):
             path.unlink()

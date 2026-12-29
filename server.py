@@ -19,6 +19,11 @@ def error_response(message, status=400):
     return jsonify(status="error", message=message), status
 
 
+@app.errorhandler(storage.EmptyLockMarker)
+def empty_lock_marker(error):
+    return error_response(str(error), 503)
+
+
 @app.errorhandler(OSError)
 @app.errorhandler(ValueError)
 def storage_error(error):
@@ -41,10 +46,12 @@ def serve_static_files(path):
 @app.route('/chat_data.json')
 def serve_chat_data():
     """Serves the generated chat data JSON file."""
-    chat_data_path = os.path.join(BASE_DIR, 'chat_data.json')
-    if not os.path.exists(chat_data_path):
+    # Do not expose a map that may still be rolled back, or stream an open file on Windows.
+    with storage.locked(BASE_DIR):
+        snapshot = read_chats.read_chat_map(BASE_DIR / "chat_data.json")
+    if snapshot is None:
         return jsonify({"chats": [], "message": "Chat data not found. Please refresh data."}), 404
-    return send_from_directory(BASE_DIR, 'chat_data.json')
+    return app.response_class(snapshot, mimetype="application/json", headers={"Cache-Control": "no-cache"})
 
 # --- API Endpoints ---
 

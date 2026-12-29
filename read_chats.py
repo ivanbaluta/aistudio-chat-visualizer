@@ -333,7 +333,7 @@ def save_sync(output: Path, previous: bytes | None, folder_id: str, chats: list[
     directory = output.parent
     valid_ids = {chat["fileId"] for chat in chats if chat.get("fileId")}
     with storage.locked(directory):
-        # A standalone sync and the Flask refresh can finish in reverse order.
+        # Also reject external changes made while downloading.
         if read_chat_map(output) != previous:
             raise RuntimeError("Another sync updated the chat map. Please retry.")
 
@@ -344,22 +344,26 @@ def save_sync(output: Path, previous: bytes | None, folder_id: str, chats: list[
         if previous is None and (kept_favorites != favorites or kept_tags != data["tags"]):
             raise RuntimeError("Existing favorites or tags do not match this folder. Restore the previous chat map before syncing.")
 
-        storage.write_json(output, {"cacheVersion": CACHE_VERSION, "folderId": folder_id, "chats": chats})
-        if not valid_ids:
-            return
-        if kept_favorites != favorites:
-            storage.write_json(directory / "favorites.json", kept_favorites)
-        if kept_tags != data["tags"]:
+        updates = {output: {"cacheVersion": CACHE_VERSION, "folderId": folder_id, "chats": chats}}
+        if valid_ids and kept_favorites != favorites:
+            updates[directory / "favorites.json"] = kept_favorites
+        if valid_ids and kept_tags != data["tags"]:
             data["tags"] = kept_tags
-            storage.write_json(directory / "tag_data.json", data)
+            updates[directory / "tag_data.json"] = data
+        storage.write_sync_files(updates)
 
 
 # --- Main Execution ---
 
 def main(interactive: bool = True, progress_callback: Callable[[int, int, str], None] | None = None):
-    """Main function to run the sync script."""
+    """Use the same sync lock for the CLI and background refreshes."""
+    output = Path(OUTPUT_FILE)
+    with storage.sync_lock(output.parent):
+        _sync(output, interactive, progress_callback)
+
+
+def _sync(output: Path, interactive: bool, progress_callback: Callable[[int, int, str], None] | None):
     try:
-        output = Path(OUTPUT_FILE)
         previous = read_chat_map(output)
         saved_id, existing_cache = load_existing_cache(previous)
         creds = authenticate(interactive=interactive)

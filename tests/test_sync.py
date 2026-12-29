@@ -2,12 +2,27 @@ import json
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import read_chats
+import storage
+
+
+def _edit_and_try_sync(output):
+    with storage.locked(output.parent):
+        storage.write_json(output.with_name("favorites.json"), ["b"])
+    with patch.multiple(
+        read_chats,
+        OUTPUT_FILE=str(output),
+        read_chat_map=Mock(side_effect=AssertionError("Concurrent sync read the map")),
+        authenticate=Mock(side_effect=AssertionError("Concurrent sync reached authentication")),
+    ):
+        read_chats.main(interactive=False)
 
 
 class TestChatSync(unittest.TestCase):
@@ -61,6 +76,54 @@ class TestChatSync(unittest.TestCase):
         self.drive.files().get_media.side_effect = TimeoutError("Download timed out")
         self.assert_sync_preserves_files({"files": [self.cached, self.changed]})
         self.drive.files().get_media.assert_called_once_with(fileId="b")
+
+    def test_sync_blocks_other_processes_from_syncing_but_allows_edits(self):
+        files = [self.cached, dict(self.cached, id="b", name="B")]
+
+        def fetch_files(service, folder_id):
+            other = pool.submit(_edit_and_try_sync, self.output)
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                other.result(timeout=10)
+            return files
+
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+            with patch.object(read_chats, "fetch_all_files", fetch_files):
+                self.sync()
+        self.assertEqual(json.loads(self.favorites.read_bytes()), ["b"])
+        saved = self.output.read_bytes()
+        self.sync({"files": files})
+        self.assertEqual(self.output.read_bytes(), saved)
+
+    def test_sync_reclaims_only_a_local_stale_marker(self):
+        marker = self.output.with_name(".chat-sync.active")
+        marker.write_text("other-platform", encoding="ascii")
+        with self.assertRaisesRegex(RuntimeError, "already in progress"):
+            self.sync({"files": []})
+        self.drive.files.assert_not_called()
+        self.assertEqual(marker.read_text(encoding="ascii"), "other-platform")
+
+        marker.write_text(sys.platform, encoding="ascii")
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.sync({"incompleteSearch": True})
+        self.assertFalse(marker.exists())
+
+    def test_empty_sync_marker_requires_manual_recovery(self):
+        marker = self.output.with_name(".chat-sync.active")
+        marker.touch()
+        with self.assertRaises(RuntimeError) as raised:
+            self.sync({"files": []})
+        self.assertIn(marker.name, str(raised.exception))
+        self.assertIn("stop all", str(raised.exception).lower())
+        self.assertEqual(marker.read_bytes(), b"")
+        self.drive.files.assert_not_called()
+
+    def test_sync_rechecks_a_marker_another_platform_is_writing(self):
+        marker = self.output.with_name(".chat-sync.active")
+        marker.touch()
+        with patch("storage.time.sleep", side_effect=lambda _: marker.write_bytes(b"other-platform")):
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                self.sync({"files": []})
+        self.assertEqual(marker.read_bytes(), b"other-platform")
 
     def test_unreadable_prompt_preserves_local_data(self):
         for payload in (b"{", b"{}"):

@@ -11,6 +11,9 @@ tags.json
 all_tags.json
 tag_data.json
 .chat-state.lock
+.chat-state.active
+.chat-sync.lock
+.chat-sync.active
 *.json.*.tmp
 tests/
 .github/

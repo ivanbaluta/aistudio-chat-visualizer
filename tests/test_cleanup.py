@@ -2,11 +2,24 @@ import json
 import sys
 import tempfile
 import unittest
+from os import replace
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from read_chats import save_sync
+
+
+def block_cleanup(pattern):
+    unlink = Path.unlink
+
+    def unlink_unlocked(path, **kwargs):
+        if path.match(pattern) and path.exists():
+            raise PermissionError("File in use")
+        return unlink(path, **kwargs)
+
+    return patch.object(Path, "unlink", unlink_unlocked)
 
 
 class TestSyncCleanup(unittest.TestCase):
@@ -65,6 +78,91 @@ class TestSyncCleanup(unittest.TestCase):
                 self.assertEqual(self.output.read_bytes(), self.previous)
                 self.assertEqual([self.favorites.read_bytes(), self.tags.read_bytes()], before)
                 path.write_bytes(original)
+
+    def assert_rollback_and_retry(self, blocked):
+        root = self.output.parent
+        error = PermissionError(f"Cannot replace {blocked.name}")
+
+        def replace_unlocked(source, target):
+            if Path(target) == blocked:
+                raise error
+            replace(source, target)
+
+        def snapshot():
+            return {path.name: path.read_bytes() for path in root.glob("*.json")}
+
+        before = snapshot()
+        with patch("storage.os.replace", side_effect=replace_unlocked), self.assertRaises(PermissionError) as raised:
+            self.sync("a")
+        self.assertIs(raised.exception, error)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse(list(root.glob("*.tmp")))
+
+        self.sync("a")
+        self.assertEqual(json.loads(self.output.read_bytes())["chats"], [{"fileId": "a"}])
+        self.assertEqual(json.loads(self.favorites.read_bytes()), ["a"])
+        self.assertEqual(json.loads(self.tags.read_bytes())["tags"], {"a": ["Work"]})
+
+    def test_failed_favorites_write_restores_chat_map(self):
+        self.assert_rollback_and_retry(self.favorites)
+
+    def test_failed_tag_write_restores_chat_map_and_favorites(self):
+        self.assert_rollback_and_retry(self.tags)
+
+    def test_failed_backup_cleanup_warns_and_preserves_successful_sync(self):
+        with block_cleanup("chat_data.json.*.tmp"), self.assertLogs("storage", level="WARNING") as logs:
+            self.sync("a")
+        self.assertEqual(json.loads(self.output.read_bytes())["chats"], [{"fileId": "a"}])
+        self.assertEqual(json.loads(self.favorites.read_bytes()), ["a"])
+        self.assertEqual(json.loads(self.tags.read_bytes())["tags"], {"a": ["Work"]})
+        backup, = self.output.parent.glob("*.tmp")
+        self.assertEqual(backup.read_bytes(), self.previous)
+        self.assertIn(backup.name, logs.output[0])
+
+    def test_failed_temp_cleanup_preserves_the_write_error(self):
+        error = OSError("Cannot replace chat map")
+        with (
+            patch("storage.os.replace", side_effect=error),
+            block_cleanup("*.tmp"),
+            self.assertLogs("storage", level="WARNING") as logs,
+            self.assertRaises(OSError) as raised,
+        ):
+            self.sync("a", "b")
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.output.read_bytes(), self.previous)
+        temporary, = self.output.parent.glob("*.tmp")
+        self.assertIn(temporary.name, logs.output[0])
+
+    def test_failed_rollback_keeps_the_original_and_restores_other_files(self):
+        original = self.favorites.read_bytes()
+
+        def replace_unlocked(source, target):
+            if target == self.tags or (target == self.favorites and self.favorites.read_bytes() != original):
+                raise PermissionError("File in use")
+            replace(source, target)
+
+        with (
+            patch("storage.os.replace", side_effect=replace_unlocked),
+            block_cleanup(".chat-state.active"),
+            self.assertLogs("storage", level="WARNING") as logs,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            self.sync("a")
+        self.assertIn(".chat-state.active", logs.output[0])
+        self.assertEqual(self.output.read_bytes(), self.previous)
+        backup, = self.output.parent.glob("*.tmp")
+        self.assertIn(backup.name, str(raised.exception))
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_failed_first_tag_migration_preserves_legacy_files(self):
+        self.tags.unlink()
+        assignments = self.tags.with_name("tags.json")
+        catalog = self.tags.with_name("all_tags.json")
+        assignments.write_bytes(b'{"a":["Work"],"b":["Home"]}')
+        catalog.write_bytes(b'["Work","Home"]')
+        self.assert_rollback_and_retry(self.tags)
+        self.assertEqual(assignments.read_bytes(), b'{"a":["Work"],"b":["Home"]}')
+        self.assertEqual(catalog.read_bytes(), b'["Work","Home"]')
 
     def test_stale_sync_cannot_undo_a_newer_sync(self):
         self.sync("a", "b", "c")

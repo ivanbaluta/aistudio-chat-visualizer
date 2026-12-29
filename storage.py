@@ -1,9 +1,13 @@
 """Shared JSON storage for the Flask API and Drive sync."""
 
+import errno
 import json
+import logging
 import os
+import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -13,28 +17,108 @@ else:
     import fcntl
 
 
+_logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _missing = object()
+_SYNC_BUSY = "A sync is already in progress. Please retry later."
+
+
+class EmptyLockMarker(RuntimeError):
+    """The lock owner is unknown, so automatic recovery is unsafe."""
+
+
+def _cleanup(path: Path):
+    """Keep the original write or rollback result even if cleanup fails."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        _logger.warning("Could not remove %s (%s)", path.name, error)
+
+
+def _lock_file(handle, *, wait: bool):
+    # Closing the handle releases the lock, including on exceptions.
+    if os.name == "nt":
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+    else:
+        flags = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+        fcntl.flock(handle, flags)
+
+
+def _claim_marker(marker: Path, *, wait: bool):
+    # Windows and Docker can both hold a native lock on the same bind mount.
+    # Exclusive creation crosses that boundary. Holding the native lock lets us
+    # reclaim a marker left by a crashed process on the same platform.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return marker.open("x", encoding="ascii")
+        except FileExistsError:
+            try:
+                platform = marker.read_text(encoding="ascii")
+                if not platform:
+                    # A different platform may still be writing its name.
+                    time.sleep(0.05)
+                    platform = marker.read_text(encoding="ascii")
+            except FileNotFoundError:
+                continue
+            if not platform:
+                raise EmptyLockMarker(
+                    f"{marker.name} is empty. Retry first. If it stays empty, stop all servers, "
+                    "containers and sync processes using this directory before removing the file."
+                ) from None
+            if platform == sys.platform:
+                return None
+            if not wait:
+                raise RuntimeError(_SYNC_BUSY) from None
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Local data is busy. Please retry later.") from None
+            time.sleep(0.05)
+
+
+@contextmanager
+def _shared_lock(path: Path, *, wait: bool):
+    """Coordinate native processes and containers sharing the same data directory."""
+    with path.open("a+b") as handle:
+        try:
+            _lock_file(handle, wait=wait)
+        except OSError as error:
+            if wait or error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            raise RuntimeError(_SYNC_BUSY) from error
+
+        marker = path.with_suffix(".active")
+        owner = _claim_marker(marker, wait=wait)
+        try:
+            if owner is not None:
+                with owner:
+                    owner.write(sys.platform)
+            yield
+        finally:
+            _cleanup(marker)
 
 
 @contextmanager
 def locked(directory: Path):
     """Serialize read-modify-write across Flask threads and standalone sync processes."""
-    with _lock, (directory / ".chat-state.lock").open("a+b") as handle:
-        if os.name == "nt":
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        # Closing the handle releases the lock, including on exceptions.
+    with _lock, _shared_lock(directory / ".chat-state.lock", wait=True):
         yield
+
+
+def sync_lock(directory: Path):
+    """Reject overlapping syncs without blocking edits while Drive is being read."""
+    return _shared_lock(directory / ".chat-sync.lock", wait=False)
+
+
+def _temporary_file(path: Path, **options):
+    return tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False, **options
+    )
 
 
 def write_json(path: Path, data):
     """Publish only a complete file, keeping the temporary file on the same volume."""
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
-    )
+    tmp = _temporary_file(path, mode="w", encoding="utf-8")
     try:
         with tmp:
             json.dump(data, tmp, indent=2, ensure_ascii=False)
@@ -42,7 +126,42 @@ def write_json(path: Path, data):
             os.fsync(tmp.fileno())
         os.replace(tmp.name, path)
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        _cleanup(Path(tmp.name))
+
+
+def write_sync_files(updates: dict[Path, object]):
+    """Publish under locked(), restoring earlier replacements if a later write fails."""
+    backups = {}
+    written = []
+    *earlier, last = updates
+    try:
+        # Only the last write can create a file (first sync or first tag migration).
+        # Stage the original bytes before publishing so rollback needs no extra file space.
+        for path in earlier:
+            with _temporary_file(path) as tmp:
+                backups[path] = Path(tmp.name)
+                tmp.write(path.read_bytes())
+                tmp.flush()
+                os.fsync(tmp.fileno())
+
+        for path in earlier:
+            write_json(path, updates[path])
+            written.append(path)
+        write_json(last, updates[last])
+    except BaseException as error:
+        failed = []
+        for path in reversed(written):
+            backup = backups.pop(path)
+            try:
+                os.replace(backup, path)
+            except OSError:
+                failed.append(backup.name)
+        if failed:
+            raise RuntimeError("Sync failed. Restore the original files from " + ", ".join(failed)) from error
+        raise
+    finally:
+        for backup in backups.values():
+            _cleanup(backup)
 
 
 def _read(path: Path, default):
