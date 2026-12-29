@@ -11,9 +11,10 @@ function mockServer(t) {
         'chat_data.json': { chats: [] }
     };
     const writes = [];
-    t.mock.method(globalThis, 'fetch', async (url, { method = 'GET', body } = {}) => {
-        if (method !== 'GET') writes.push([method, url, JSON.parse(body)]);
-        return data[url] instanceof Response ? data[url] : Response.json(data[url]);
+    t.mock.method(globalThis, 'fetch', async (url, { method = 'GET', body, signal } = {}) => {
+        if (method !== 'GET') writes.push([method, url, body && JSON.parse(body)]);
+        const result = typeof data[url] === 'function' ? await data[url](signal) : data[url];
+        return result instanceof Response ? result : Response.json(result);
     });
     return { data, writes };
 }
@@ -39,6 +40,45 @@ test('a failed reload keeps the previous data and blocks writes until recovery',
     await api.setFavorite('B', true);
     assert.deepEqual(writes, [['PATCH', '/api/favorites', { chatId: 'B', favorite: true }]]);
     assert.deepEqual(state.favoriteIds, new Set(['C', 'D', 'B']));
+});
+
+test('invalid chat records and duplicate IDs cannot replace the last good snapshot', async t => {
+    const { data, writes } = mockServer(t);
+    const root = { fileId: 'A', fileName: 'Root', description: null, createdDate: null, modifiedDate: null };
+    const child = { fileId: 'B', fileName: 'Child', parent: { id: 'prompts/A' } };
+    data['chat_data.json'] = { chats: [root] };
+    await api.loadInitialData();
+    const previous = state.fullChatData;
+    data['/api/favorites'] = [];
+    data['/api/tag-data'] = { tags: {}, allTags: [] };
+
+    const invalidRecords = [
+        null, [], {}, { ...root, fileName: null }, { ...root, fileId: 1 },
+        { ...root, fileId: '' }, { ...root, fileId: 'a b' }, { ...root, fileId: 'a/b' },
+        { ...root, fileId: 'A->B' }, { ...root, fileId: 'x'.repeat(256) },
+        { ...root, fileId: 'constructor' }, { ...root, fileId: '__proto__' },
+        { ...root, description: {} }, { ...root, createdDate: [] }, { ...root, modifiedDate: false }
+    ];
+    for (const map of [null, {}, { chats: {} }, ...invalidRecords.map(record => ({ chats: [child, record] }))]) {
+        data['chat_data.json'] = map;
+        await assert.rejects(api.loadInitialData(), /Invalid chat/);
+        assert.equal(state.dataReady, false);
+        assert.equal(state.fullChatData, previous);
+    }
+    data['chat_data.json'] = { chats: [root, child, child] };
+    await assert.rejects(api.loadInitialData(), /Duplicate chat ID/);
+    assert.equal(state.dataReady, false);
+    assert.equal(state.fullChatData, previous);
+    assert.deepEqual(state.favoriteIds, new Set(['A']));
+    assert.deepEqual(state.tagsData, { B: ['work'] });
+    assert.deepEqual(state.allTags, ['work']);
+    await assert.rejects(api.setFavorite('A', false));
+    assert.deepEqual(writes, []);
+
+    data['chat_data.json'] = { chats: [root, child] };
+    await api.loadInitialData();
+    assert.equal(state.dataReady, true);
+    assert.equal(state.fullChatData.length, 2);
 });
 
 test('deleting a global tag updates its assignments in the same request', async t => {
@@ -148,6 +188,58 @@ test('rendering the same graph is a no-op and changing a favorite updates only i
     updateGraph();
     assert.deepEqual(events, [['nodes', 'update', ['B']]]);
     assert.equal(state.nodesDataSet.get('B').color, '#FFD700');
+});
+
+test('resetting filters and refreshing restore the sorted node and sibling order', async t => {
+    const { data } = mockServer(t);
+    const { DOM, initialize, updateGraph, loadAndRender } = await mockClient(t);
+    const chats = [
+        { fileId: 'A', fileName: 'Root' },
+        { fileId: 'B', fileName: 'First', parent: { id: 'A' } },
+        { fileId: 'C', fileName: 'Second', parent: { id: 'A' } },
+        { fileId: 'D', fileName: 'Other' }
+    ];
+    data['chat_data.json'].chats = chats;
+    await initialize();
+    DOM.searchInput.value = 'Second';
+    updateGraph(true);
+    assert.deepEqual(state.nodesDataSet.getIds(), ['A', 'C']);
+    const removed = [];
+    state.nodesDataSet.on('remove', (_, { items }) => removed.push(...items));
+    DOM.clearFiltersBtn.click();
+    assert.deepEqual(state.nodesDataSet.getIds(), ['A', 'B', 'C', 'D']);
+    assert.deepEqual(state.edgesDataSet.getIds(), ['A->B', 'A->C']);
+    assert.deepEqual(removed, ['C']);
+
+    chats[2].modifiedDate = '2026-01-02T00:00:00Z';
+    chats[3].modifiedDate = '2026-01-03T00:00:00Z';
+    await loadAndRender();
+    assert.deepEqual(state.nodesDataSet.getIds(), ['D', 'C', 'A', 'B']);
+    assert.deepEqual(state.edgesDataSet.getIds(), ['A->C', 'A->B']);
+    assert.equal(state.network.focused, 'D');
+});
+
+test('restoring a nested branch reconnects even the edges that survived filtering', async t => {
+    const { data } = mockServer(t);
+    const { DOM, initialize, updateGraph } = await mockClient(t);
+    data['chat_data.json'].chats = [
+        { fileId: 'D', fileName: 'D', parent: { id: 'C' } },
+        { fileId: 'A', fileName: 'A' },
+        { fileId: 'B', fileName: 'B', parent: { id: 'A' } },
+        { fileId: 'C', fileName: 'C', parent: { id: 'A' } }
+    ];
+    await initialize();
+    const initialEdges = state.edgesDataSet.getIds();
+    DOM.searchInput.value = 'D';
+    updateGraph(true);
+    assert.deepEqual(state.nodesDataSet.getIds(), ['D', 'A', 'C']);
+
+    // Keeping C->D attached makes vis-network place C above B after reset.
+    const reconnected = [];
+    state.edgesDataSet.on('add', (_, { items }) => reconnected.push(...items));
+    DOM.clearFiltersBtn.click();
+    assert.deepEqual(state.nodesDataSet.getIds(), ['D', 'A', 'B', 'C']);
+    assert.deepEqual(reconnected, initialEdges);
 });
 
 test('filter and sync changes remove obsolete nodes, links and descriptions', async t => {
@@ -270,6 +362,7 @@ test('reloading updates the open chat and closes it when the chat disappears', a
     data['/api/tag-data'].tags = {};
     await loadAndRender();
     assert.equal(DOM.descriptionPanel.classList.hidden, true);
+    assert.equal(DOM.networkContainer.style.display, 'none');
     assert.equal(state.nodesDataSet.length, 0);
     assert.equal(state.currentOpenChatId, null);
     state.network.click({ nodes: ['B'] });
@@ -289,6 +382,108 @@ test('reloading does not reopen a manually closed chat', async t => {
     await loadAndRender();
     assert.equal(state.currentOpenChatId, null);
     assert.equal(DOM.descriptionPanel.classList.hidden, true);
+});
+
+async function mockRefresh(t) {
+    const { data } = mockServer(t);
+    const { DOM, initialize } = await mockClient(t);
+    data['chat_data.json'].chats = [{ fileId: 'A', fileName: 'Original' }];
+    data['/api/refresh-data'] = { status: 'started' };
+    await initialize();
+    t.mock.method(console, 'error', () => {});
+    setTimeout.mock.mockImplementation((callback, delay) => {
+        if (!delay || delay === 1000) callback();
+    });
+    return { data, DOM };
+}
+
+test('interrupted syncs stop polling and release the controls for another refresh', async t => {
+    const { data, DOM } = await mockRefresh(t);
+    for (const [reply, expected] of [
+        [{ status: 'idle' }, /refresh again/i],
+        [{ status: 'error', message: 'Drive unavailable' }, /Drive unavailable/],
+        [{ status: 'unknown' }, /Unexpected sync status/]
+    ]) {
+        data['/api/refresh-status'] = reply;
+        await DOM.refreshDataBtn.click();
+        assert.match(DOM.notificationBar.textContent, expected);
+        assert.equal(DOM.notificationBar.className, 'error');
+        assert.equal(DOM.refreshDataBtn.disabled, false);
+        assert.equal(DOM.refreshSpinner.classList.hidden, true);
+        assert.equal(DOM.favoriteStar.inert, false);
+        assert.equal(DOM.manageTagsBtn.disabled, false);
+    }
+    data['/api/refresh-status'] = { status: 'success' };
+    data['chat_data.json'].chats[0].fileName = 'Updated';
+    await DOM.refreshDataBtn.click();
+    assert.equal(state.nodesDataSet.get('A').label, 'Updated');
+    assert.equal(DOM.notificationBar.className, 'success');
+});
+
+test('a slow status request finishes before the next poll is scheduled', async t => {
+    const { data, DOM } = await mockRefresh(t);
+    let release;
+    let polls = 0;
+    data['/api/refresh-status'] = () => {
+        if (++polls === 1) return new Promise(resolve => { release = resolve; });
+        return { status: 'success' };
+    };
+    const refresh = DOM.refreshDataBtn.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(polls, 1);
+    assert.equal(DOM.refreshDataBtn.disabled, true);
+    assert.equal(DOM.refreshSpinner.classList.hidden, false);
+    release({ status: 'running', current: 1 });
+    await refresh;
+    assert.equal(polls, 2);
+    assert.equal(DOM.notificationBar.className, 'success');
+});
+
+test('the sync timeout measures time without progress, not total download time', async t => {
+    const { data, DOM } = await mockRefresh(t);
+    let now = 0;
+    t.mock.method(Date, 'now', () => now);
+    let polls = 0;
+    data['/api/refresh-status'] = () => {
+        now += 4 * 60_000;
+        if (++polls > 3) return { status: 'success' };
+        return { status: 'running', current: 1 };
+    };
+    await DOM.refreshDataBtn.click();
+    assert.equal(polls, 3);
+    assert.match(DOM.notificationBar.textContent, /No sync progress/);
+    assert.equal(DOM.refreshDataBtn.disabled, false);
+    assert.equal(DOM.manageTagsBtn.disabled, false);
+});
+
+test('a timeout starting or polling a sync releases the controls', async t => {
+    const { data, DOM } = await mockRefresh(t);
+    t.mock.method(AbortSignal, 'timeout', () =>
+        AbortSignal.abort(new DOMException('Timeout', 'TimeoutError')));
+    for (const url of ['/api/refresh-data', '/api/refresh-status']) {
+        data[url] = signal => signal.throwIfAborted();
+        await DOM.refreshDataBtn.click();
+        assert.match(DOM.notificationBar.textContent, /timed out/);
+        assert.equal(DOM.refreshDataBtn.disabled, false);
+        assert.equal(DOM.manageTagsBtn.disabled, false);
+        data[url] = { status: 'started' };
+    }
+});
+
+test('a rejected map keeps the old graph read-only until the next successful refresh', async t => {
+    const { data, DOM } = await mockRefresh(t);
+    data['/api/refresh-status'] = { status: 'success' };
+    data['chat_data.json'].chats[0].fileName = null;
+    await DOM.refreshDataBtn.click();
+    assert.equal(state.nodesDataSet.get('A').label, 'Original');
+    assert.equal(DOM.networkContainer.style.display, 'block');
+    assert.equal(DOM.notificationBar.className, 'error');
+    assert.equal(DOM.refreshDataBtn.disabled, false);
+    assert.equal(DOM.manageTagsBtn.disabled, true);
+    data['chat_data.json'].chats[0].fileName = 'Recovered';
+    await DOM.refreshDataBtn.click();
+    assert.equal(state.nodesDataSet.get('A').label, 'Recovered');
+    assert.equal(DOM.manageTagsBtn.disabled, false);
 });
 
 test('a failed tag assignment cannot remove a tag from a newly opened chat', async t => {

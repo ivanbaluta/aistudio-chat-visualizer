@@ -254,6 +254,7 @@ def process_files(
 
     files_to_download: list[dict[str, Any]] = []
     chat_map: list[dict[str, Any]] = []
+    seen_ids = set()
     cached_count = 0
 
     for file_data in files:
@@ -264,13 +265,24 @@ def process_files(
         file_id = prompt_id(file_data.get("id"))
         if not file_id:
             raise RuntimeError("Invalid Drive file ID. Sync stopped without saving changes.")
+        # Overlapping pages may also omit chats, so pruning marks would be unsafe.
+        if file_id in seen_ids:
+            raise RuntimeError("Duplicate Drive file ID. Sync stopped without saving changes. Please retry.")
+        seen_ids.add(file_id)
+        name = file_data.get("name", "Unknown")
+        created_time = file_data.get("createdTime")
         modified_time = file_data.get("modifiedTime")
+        description = file_data.get("description")
+        if not isinstance(name, str) or any(
+            value is not None and not isinstance(value, str) for value in (created_time, modified_time, description)
+        ):
+            raise RuntimeError("Invalid Drive file metadata. Sync stopped without saving changes.")
 
         if file_id in existing_cache:
             cached_chat = existing_cache[file_id]
             if cached_chat.get("modifiedDate") == modified_time:
-                cached_chat["fileName"] = file_data.get("name", cached_chat.get("fileName"))
-                cached_chat["description"] = file_data.get("description", cached_chat.get("description"))
+                # Match a full download even when Drive omits a cleared description.
+                cached_chat.update(fileName=name, createdDate=created_time, description=description)
                 chat_map.append(cached_chat)
                 cached_count += 1
                 continue

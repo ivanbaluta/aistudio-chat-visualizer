@@ -4,8 +4,12 @@
 
 import { state, API } from './state.js';
 
+const REQUEST_TIMEOUT_MS = 30_000;
+
 async function requestJSON(url, options) {
-    const response = await fetch(url, options);
+    // The server starts a background job, so no individual read needs to wait for Drive.
+    const signal = options?.method === 'PATCH' ? undefined : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const response = await fetch(url, { ...options, signal });
     if (url === API.chatData && response.status === 404) return { chats: [] };
     if (!response.ok) {
         const error = await response.json().catch(() => null);
@@ -32,23 +36,41 @@ function applyTagData({ tags, allTags }) {
     state.allTags = allTags;
 }
 
+function validChatId(id) {
+    // IDs are keys in the tag lookup and are joined with "->" for graph edges.
+    return typeof id === 'string' && id.length > 0 && id.length <= 255 &&
+        !/[\s/]/.test(id) && !id.includes('->') && !Object.hasOwn(Object.prototype, id);
+}
+
 /**
  * Keep the last snapshot intact until every read succeeds.
  */
 export async function loadInitialData() {
     state.dataReady = false;
-    const [favorites, tagData, { chats }] = await Promise.all([
+    const [favorites, tagData, chatData] = await Promise.all([
         requestJSON(API.favorites),
         requestJSON(API.tagData),
         requestJSON(API.chatData)
     ]);
-    if (!Array.isArray(favorites) || !Array.isArray(chats)) throw new Error('Invalid chat or favorites data.');
-    // The server can still serve a legacy map before the first sync after an upgrade.
+    const chats = chatData?.chats;
+    if (!Array.isArray(favorites)) throw new Error('Invalid favorites data.');
+    if (!Array.isArray(chats)) throw new Error('Invalid chat data.');
+    const ids = new Set();
     for (const chat of chats) {
+        if (!validChatId(chat?.fileId) || typeof chat.fileName !== 'string' ||
+            [chat.description, chat.createdDate, chat.modifiedDate].some(
+                value => value != null && typeof value !== 'string'
+            )) {
+            throw new Error('Invalid chat data.');
+        }
+        if (ids.has(chat.fileId)) throw new Error('Duplicate chat ID.');
+        ids.add(chat.fileId);
+
+        // A legacy map can contain invalid links until the first sync after an upgrade.
         const validLink = link => {
             if (typeof link?.id !== 'string') return false;
             const id = link.id.replace(/^prompts\//, '');
-            return id.length > 0 && id.length <= 255 && !/[\s/]/.test(id) && id !== chat.fileId;
+            return validChatId(id) && id !== chat.fileId;
         };
         if (!validLink(chat.parent)) chat.parent = null;
         chat.children = Array.isArray(chat.children) ? chat.children.filter(validLink) : [];

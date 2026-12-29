@@ -12,6 +12,8 @@ import * as graph from './js/graph.js';
 import * as filters from './js/filters.js';
 import * as ui from './js/ui.js';
 
+const POLL_INTERVAL_MS = 1000;
+const SYNC_STALL_MS = 5 * 60_000;
 let busy = false;
 
 // A late response must not replace a newer snapshot in the same tab.
@@ -55,8 +57,10 @@ export function onFilterChange() {
  * Loads all data and renders the initial visualization.
  */
 export async function loadAndRender() {
-    DOM.loadingLabel.style.display = 'block';
-    DOM.networkContainer.style.display = 'none';
+    if (!state.network || !state.fullChatData.length) {
+        DOM.loadingLabel.style.display = 'block';
+        DOM.networkContainer.style.display = 'none';
+    }
 
     try {
         await api.loadInitialData();
@@ -73,6 +77,7 @@ export async function loadAndRender() {
 
     if (state.fullChatData.length === 0) {
         if (state.network) graph.renderGraph([]);
+        DOM.networkContainer.style.display = 'none';
         DOM.loadingLabel.innerText = "No chat data found. Click '🔄 Refresh Data from Drive' to sync your chats.";
         DOM.loadingLabel.style.display = 'block';
         graph.updateChatCounter(0, 0);
@@ -88,9 +93,28 @@ export async function loadAndRender() {
     updateGraph();
 }
 
-/**
- * Handles the Google Drive data refresh flow and polls background task status.
- */
+async function waitForRefresh() {
+    let completed = 0;
+    let lastProgress = Date.now();
+    while (true) {
+        await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+        const { status, message, current } = await api.queryRefreshStatus();
+        if (status === 'success') return;
+        if (status === 'error') throw new Error(message || 'Sync failed on server.');
+        if (status === 'idle') throw new Error('The server lost track of the sync. Please refresh again.');
+        if (status !== 'running') throw new Error('Unexpected sync status. Please refresh again.');
+
+        // Keep waiting for large imports while downloads are making progress.
+        if (current > completed) {
+            completed = current;
+            lastProgress = Date.now();
+        } else if (Date.now() - lastProgress >= SYNC_STALL_MS) {
+            throw new Error('No sync progress detected. The sync may still be running. Refresh to check again.');
+        }
+        if (message) ui.showNotification(message, 'success', 0);
+    }
+}
+
 async function handleRefreshClick() {
     if (busy) return;
     setBusy(true);
@@ -99,38 +123,14 @@ async function handleRefreshClick() {
 
     try {
         await api.triggerRefresh();
-
-        await new Promise((resolve, reject) => {
-            const pollInterval = setInterval(async () => {
-                try {
-                    const statusData = await api.queryRefreshStatus();
-
-                    if (statusData.status === 'running') {
-                        if (statusData.message) {
-                            ui.showNotification(statusData.message, 'success', 0);
-                        }
-                    } else if (statusData.status === 'success') {
-                        clearInterval(pollInterval);
-                        ui.showNotification('Data updated! Reloading graph...', 'success', 4000);
-                        resolve(statusData);
-                    } else if (statusData.status === 'error') {
-                        clearInterval(pollInterval);
-                        ui.showNotification(statusData.message || 'Sync failed on server.', 'error', 6000);
-                        reject(new Error(statusData.message || 'Sync failed on server.'));
-                    }
-                } catch (pollErr) {
-                    clearInterval(pollInterval);
-                    ui.showNotification(pollErr.message, 'error', 6000);
-                    reject(pollErr);
-                }
-            }, 1000);
-        });
-
+        await waitForRefresh();
         await loadAndRender();
-
+        ui.showNotification('Data updated!', 'success', 4000);
     } catch (error) {
         console.error('Refresh failed:', error);
-        ui.showNotification(error.message, 'error', 6000);
+        const message = error.name === 'TimeoutError' ? 'Server request timed out. Please refresh again.' : error.message;
+        if (state.dataReady) ui.showNotification(message, 'error', 6000);
+        else ui.showNotification(`${message} Editing is disabled until data reloads.`, 'error', 0);
     } finally {
         setBusy(false);
         DOM.refreshSpinner.classList.add('hidden');

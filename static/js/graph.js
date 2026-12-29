@@ -60,12 +60,39 @@ export function createNetworkGraph(onGraphClick) {
  */
 export function renderGraph(dataToRender) {
     const { nodesDataSet: nodes, edgesDataSet: edges } = state;
-    const activeNodeIds = new Set(dataToRender.map(c => c.fileId));
-    const activeEdgeIds = new Set();
-    const changedNodes = [];
-    const newEdges = [];
+    const nodeIds = dataToRender.map(c => c.fileId);
+    const activeNodeIds = new Set(nodeIds);
+    const activeEdges = [];
     let rootId;
 
+    for (const { fileId: id, parent } of dataToRender) {
+        const parentId = parent?.id.replace('prompts/', '');
+        if (activeNodeIds.has(parentId)) {
+            activeEdges.push({ id: `${parentId}->${id}`, from: parentId, to: id, arrows: 'to' });
+        } else {
+            rootId ??= id;
+        }
+    }
+
+    // DataSet appends new nodes. Keep the longest prefix already in the right order.
+    const removedIds = [];
+    let retained = 0;
+    for (const id of nodes.getIds()) {
+        if (id === nodeIds[retained]) retained++;
+        else removedIds.push(id);
+    }
+
+    // Hierarchical layout also depends on the order edges were attached to each node.
+    const structureChanged = removedIds.length > 0 || retained !== nodeIds.length ||
+        edges.length !== activeEdges.length || edges.getIds().some((id, i) => id !== activeEdges[i].id);
+    if (structureChanged && edges.length) edges.clear();
+    nodes.remove(removedIds);
+    // An open vis-network tooltip keeps its own copy of the previous description.
+    if (state.isFirstDraw || removedIds.length) {
+        DOM.networkContainer.querySelector('.vis-tooltip')?.replaceChildren();
+    }
+
+    const changedNodes = [];
     for (const chat of dataToRender) {
         const id = chat.fileId;
         const label = chat.fileName.replace('.txt', '');
@@ -76,25 +103,9 @@ export function renderGraph(dataToRender) {
         if (!current || current.label !== label || current.color !== color || current.title !== title) {
             changedNodes.push({ id, label, color, title });
         }
-
-        const parentId = chat.parent?.id.replace('prompts/', '');
-        if (!activeNodeIds.has(parentId)) {
-            rootId ??= id;
-            continue;
-        }
-        const edgeId = `${parentId}->${id}`;
-        activeEdgeIds.add(edgeId);
-        if (!edges.get(edgeId)) newEdges.push({ id: edgeId, from: parentId, to: id, arrows: 'to' });
-    }
-
-    edges.remove(edges.getIds().filter(id => !activeEdgeIds.has(id)));
-    const removedIds = nodes.remove(nodes.getIds().filter(id => !activeNodeIds.has(id)));
-    // An open vis-network tooltip keeps its own copy of the previous description.
-    if (state.isFirstDraw || removedIds.length) {
-        DOM.networkContainer.querySelector('.vis-tooltip')?.replaceChildren();
     }
     nodes.update(changedNodes);
-    edges.add(newEdges);
+    if (structureChanged) edges.add(activeEdges);
     return rootId ?? dataToRender[0]?.fileId;
 }
 

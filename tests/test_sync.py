@@ -148,6 +148,31 @@ class TestChatSync(unittest.TestCase):
         self.assertEqual(chats["b"]["children"], [{"id": "prompts/a"}])
         self.assertEqual(chats["a"]["parent"], {"id": "prompts/b", "inferred": True})
 
+    def test_cache_hits_repair_metadata_from_drive_without_downloading(self):
+        files = [dict(self.cached, createdTime="2024-12-01"), dict(self.changed, description="Updated")]
+        self.output.write_bytes(b'{"folderId":"folder","chats":[]}')
+        download = self.drive.files().get_media
+        download.return_value = b'{"chunkedPrompt":{"chunks":[]}}'
+        self.sync({"files": files})
+        original = self.output.read_bytes()
+        data = json.loads(original)
+        for chat in data["chats"]:
+            chat.update(createdDate=[], description={})
+        self.output.write_text(json.dumps(data), encoding="utf-8")
+        download.reset_mock()
+
+        for _ in range(2):
+            self.sync({"files": files})
+            self.assertEqual(self.output.read_bytes(), original)
+            download.assert_not_called()
+
+    def test_invalid_drive_metadata_preserves_map_and_marks(self):
+        for file in (self.cached, self.changed):
+            for key, value in (("name", None), ("createdTime", []), ("modifiedTime", 42), ("description", {})):
+                with self.subTest(file_id=file["id"], key=key):
+                    self.assert_sync_preserves_files({"files": [{**file, key: value}]})
+                    self.drive.files().get_media.assert_not_called()
+
     def test_legacy_and_invalid_links_are_refetched_once_and_preserve_explicit_parents(self):
         data = json.loads(self.output.read_bytes())
         data["chats"][1].update(parent={"id": "prompts/stale"})
@@ -226,6 +251,15 @@ class TestChatSync(unittest.TestCase):
         self.sync({"files": files[:2]})
         self.drive.files().get_media.assert_not_called()
         self.assertIsNone(json.loads(self.output.read_bytes())["chats"][-1]["parent"])
+
+    def test_duplicate_drive_ids_across_pages_stop_sync_before_download_or_cleanup(self):
+        for first, duplicate_id in ((self.cached, "a"), (self.changed, "prompts/b")):
+            with self.subTest(duplicate_id=duplicate_id):
+                self.assert_sync_preserves_files(
+                    {"files": [first], "nextPageToken": "second"},
+                    {"files": [dict(first, id=duplicate_id)]},
+                )
+                self.drive.files().get_media.assert_not_called()
 
     def test_incomplete_second_page_preserves_local_data(self):
         self.assert_sync_preserves_files(
